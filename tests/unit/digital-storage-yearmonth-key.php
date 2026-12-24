@@ -21,14 +21,18 @@ if (!in_array($mode, ['new', 'old'], true)) {
     throw new RuntimeException('Unknown mode: ' . $mode);
 }
 
-if (!defined('ABSPATH')) {
-    define('ABSPATH', $root . '/');
-}
-
 // ── 暫存的真檔案系統 ────────────────────────────────────────────────────────
 $tmp = rtrim(str_replace('\\', '/', sys_get_temp_dir()), '/') . '/ys-wci-ym-' . bin2hex(random_bytes(6));
 if (!mkdir($tmp . '/uploads', 0777, true) && !is_dir($tmp . '/uploads')) {
     throw new RuntimeException('Cannot create temp uploads dir.');
+}
+// 3.0 起 Core 的新檔預設放網站根目錄外（dirname(ABSPATH)/ys-ec-private）：ABSPATH 指到暫存區裡，
+// 讓那個位置也落在本次的暫存區，不寫到測試目錄外。
+if (!mkdir($tmp . '/site', 0777, true) && !is_dir($tmp . '/site')) {
+    throw new RuntimeException('Cannot create temp site dir.');
+}
+if (!defined('ABSPATH')) {
+    define('ABSPATH', $tmp . '/site/');
 }
 
 $GLOBALS['ys_wci_ym'] = [
@@ -212,6 +216,11 @@ if ($mode === 'new') {
     ');
 }
 
+require_once $root . '/src/YsCart/YSCwciPlainName.php';
+require_once $root . '/src/Database/YSCwciFieldReport.php';
+require_once $root . '/src/YsCart/YSCwciMigrationFields.php';
+require_once $root . '/src/YsCart/YSCwciPriceRule.php';
+require_once $root . '/src/YsCart/YSCwciFieldGuard.php';
 require_once $root . '/src/YsCart/ProductImporter.php';
 
 $importerClass = 'YangSheep\\YsCartWooImport\\YsCart\\ProductImporter';
@@ -252,9 +261,16 @@ if ($mode === 'new') {
     if (!is_file((string)$stored['path'])) {
         $fail('N1: returned path must exist on disk.');
     }
-    $expectedDir = $GLOBALS['ys_wci_ym']['uploads'] . '/ys-ec-private/digital/' . dirname((string)$stored['key']);
+    // 新檔放哪個根由 Core 決定（2.59.9 是 uploads 內，3.0 起優先放網站根目錄外）：比對 Core 目前的用途目錄。
+    $coreDir = method_exists($coreClass::digital(), 'dir')
+        ? rtrim(str_replace('\\', '/', $coreClass::digital()->dir()), '/')
+        : $GLOBALS['ys_wci_ym']['uploads'] . '/ys-ec-private/digital';
+    $expectedDir = $coreDir . '/' . dirname((string)$stored['key']);
     if (rtrim(str_replace('\\', '/', dirname((string)$stored['path'])), '/') !== rtrim($expectedDir, '/')) {
-        $fail('N1: file must land in the current uploads root month directory, got: ' . dirname((string)$stored['path']));
+        $fail('N1: file must land in the Core\'s current digital directory under the returned YYYY/MM/<random> key, got: ' . dirname((string)$stored['path']));
+    }
+    if (!str_starts_with(str_replace('\\', '/', (string)$stored['path']), $tmp . '/')) {
+        $fail('N1: the fixture must keep every stored file inside its temp directory.');
     }
     if (hash_file('sha256', (string)$stored['path']) !== hash('sha256', 'payload-A')) {
         $fail('N1: stored file content must match the source byte for byte.');
@@ -290,7 +306,10 @@ if ($mode === 'new') {
     // N3 — 現行 Core 隔離診斷是 advisory；open 不取代目錄可寫性判定。
     $GLOBALS['ys_wci_ym']['serve'] = 'open';
     $GLOBALS['ys_wci_ym']['options'] = [];
-    if ($coreClass::digital()->probe_isolation() !== 'open') {
+    // 3.0 起新檔在網站根目錄外時，「current」沒有網址可探；對外讀得到的是 uploads，探 uploads 那一份。
+    $digital = $coreClass::digital();
+    $probeArgs = method_exists($digital, 'placement') && $digital->placement() === 'outside' ? [true, 'uploads'] : [];
+    if ($digital->probe_isolation(...$probeArgs) !== 'open') {
         $fail('N3: synthetic open-server control must report open.');
     }
     $src3 = $makeSource('c.txt', 'payload-C');

@@ -33,7 +33,7 @@ if (!$ys_cwci_chrome) {
             <button type="button" class="ys-cwci-mode__tab" role="tab" data-ys-cwci-mode="manual">
                 <span class="dashicons dashicons-admin-tools" aria-hidden="true"></span>
                 <?php echo esc_html__('手動模式', 'ys-cart-woocommerce-import'); ?>
-                <small><?php echo esc_html__('工作紀錄／備份／還原', 'ys-cart-woocommerce-import'); ?></small>
+                <small><?php echo esc_html__('工作紀錄／下載備份／還原', 'ys-cart-woocommerce-import'); ?></small>
             </button>
         </div>
 
@@ -145,6 +145,24 @@ if (!$ys_cwci_chrome) {
             </div>
         </section>
 
+        <?php // 0.8.0：搬站檔案存放位置（只顯示白話狀態，不顯示伺服器路徑）。 ?>
+        <section class="ys-cwci-card" data-ys-cwci-storage>
+            <div class="ys-cwci-card__head">
+                <div>
+                    <p class="ys-cwci-kicker"><?php echo esc_html__('檔案安全', 'ys-cart-woocommerce-import'); ?></p>
+                    <h2><?php echo esc_html__('檔案存放位置', 'ys-cart-woocommerce-import'); ?></h2>
+                    <p><?php echo esc_html__('匯出與上傳的搬站套件只放在網站網址讀不到的位置；匯入結束就刪除，沒用到的套件 24 小時後自動刪除。', 'ys-cart-woocommerce-import'); ?></p>
+                </div>
+                <button type="button" class="ys-cwci-btn ys-cwci-btn--ghost" data-ys-cwci-storage-recheck>
+                    <span class="dashicons dashicons-shield" aria-hidden="true"></span>
+                    <?php echo esc_html__('重新檢查', 'ys-cart-woocommerce-import'); ?>
+                </button>
+            </div>
+            <div class="ys-cwci-backups" data-ys-cwci-storage-body>
+                <div class="ys-cwci-skeleton"></div>
+            </div>
+        </section>
+
         <div class="ys-cwci-grid">
             <section class="ys-cwci-card">
                 <div class="ys-cwci-card__head">
@@ -167,28 +185,81 @@ if (!$ys_cwci_chrome) {
                         <span class="dashicons dashicons-clipboard" aria-hidden="true"></span>
                         <?php echo esc_html__('匯出訂單', 'ys-cart-woocommerce-import'); ?>
                     </button>
+                    <?php // 0.8.0：WooCommerce Subscriptions 的訂閱；來源站沒裝 Subscriptions 時，匯出工作直接結束並註明找不到。 ?>
+                    <button type="button" class="ys-cwci-btn ys-cwci-btn--primary" data-ys-cwci-export="subscriptions">
+                        <span class="dashicons dashicons-update" aria-hidden="true"></span>
+                        <?php echo esc_html__('匯出訂閱', 'ys-cart-woocommerce-import'); ?>
+                    </button>
+                    <button type="button" class="ys-cwci-btn ys-cwci-btn--primary" data-ys-cwci-export="coupons">
+                        <span class="dashicons dashicons-tickets-alt" aria-hidden="true"></span>
+                        <?php echo esc_html__('匯出優惠券', 'ys-cart-woocommerce-import'); ?>
+                    </button>
                 </div>
+                <?php // 客戶、訂單匯出時多找的生日 meta key（排在內建的 key 前面）。 ?>
+                <div class="ys-cwci-field">
+                    <label for="ys-cwci-birthday-keys"><?php echo esc_html__('生日 meta key（選填，多個用逗號分開）', 'ys-cart-woocommerce-import'); ?></label>
+                    <input type="text" id="ys-cwci-birthday-keys" data-ys-cwci-birthday-keys spellcheck="false">
+                </div>
+                <?php // 優惠券匯出時不匯出的代碼。 ?>
+                <div class="ys-cwci-field">
+                    <label for="ys-cwci-coupon-exclude"><?php echo esc_html__('不匯出的優惠券代碼（選填，多個用逗號分開）', 'ys-cart-woocommerce-import'); ?></label>
+                    <input type="text" id="ys-cwci-coupon-exclude" data-ys-cwci-coupon-exclude spellcheck="false">
+                </div>
+                <?php // 訂單、訂閱匯出時先找的門市欄位來源（排在內建的來源前面）。 ?>
+                <div class="ys-cwci-field">
+                    <label for="ys-cwci-store-sources"><?php echo esc_html__('門市欄位來源（選填）', 'ys-cart-woocommerce-import'); ?></label>
+                    <textarea id="ys-cwci-store-sources" data-ys-cwci-store-sources rows="3" spellcheck="false" placeholder="id=_my_store_id name=_my_store_name address=_my_store_address json=_my_store_data"></textarea>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('訂單、訂閱匯出找超商門市的 meta key：一行一組，先寫的先找，第一組有門市代號的就用。id= 門市代號、name= 名稱、address= 地址，json= 是存成 JSON 的門市資料，名稱或地址缺時從這裡補；同一欄可用逗號列幾個 key，依序找。沒填也會找內建的來源，順序是黑貓選店（_wpbr_tcat_selected_store_id）、PAYUNi（_shipping_payuni_storeid，名稱地址缺時讀 _wpbr_tcat_selected_store_data），再來是其他常見物流外掛。', 'ys-cart-woocommerce-import'); ?></p>
+                </div>
+                <p class="ys-cwci-import-form__note"><?php echo esc_html__('匯出前先停來源站自動續扣：到來源站「WooCommerce → 狀態 → 排程動作」，在「待處理」搜尋 woocommerce_scheduled_subscription_payment，逐列按「取消」；訂閱狀態不要改，匯出才會記下原本的狀態。直到新站放行訂閱為止都不要恢復，免得同一期在兩邊各扣一次；顧客還能繳的 ATM／超商續約單也要先作廢。', 'ys-cart-woocommerce-import'); ?></p>
             </section>
 
+            <?php // 0.8.0：SQL 備份不落地 — 直接下載到電腦，還原時再上傳回來；主機上不留任何備份檔。 ?>
             <section class="ys-cwci-card ys-cwci-card--accent">
                 <div class="ys-cwci-card__head">
                     <div>
                         <p class="ys-cwci-kicker"><?php echo esc_html__('匯入前建議', 'ys-cart-woocommerce-import'); ?></p>
                         <h2><?php echo esc_html__('SQL 備份', 'ys-cart-woocommerce-import'); ?></h2>
-                        <p><?php echo esc_html__('建立目前 WordPress 資料表 SQL 備份，可下載、本地保留、刪除，必要時可輸入確認碼還原。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p><?php echo esc_html__('把目前 WordPress 資料表直接下載到你的電腦，主機上不會留下備份檔。需要還原時，把這份檔案上傳回來並輸入 RESTORE。', 'ys-cart-woocommerce-import'); ?></p>
                     </div>
                 </div>
                 <div class="ys-cwci-actions">
-                    <button type="button" class="ys-cwci-btn ys-cwci-btn--primary" data-ys-cwci-backup-create>
+                    <a class="ys-cwci-btn ys-cwci-btn--primary" href="#" data-ys-cwci-backup-download>
                         <span class="dashicons dashicons-database-export" aria-hidden="true"></span>
-                        <?php echo esc_html__('建立 SQL 備份', 'ys-cart-woocommerce-import'); ?>
-                    </button>
-                    <button type="button" class="ys-cwci-btn ys-cwci-btn--ghost" data-ys-cwci-backup-refresh>
-                        <span class="dashicons dashicons-list-view" aria-hidden="true"></span>
-                        <?php echo esc_html__('查看備份', 'ys-cart-woocommerce-import'); ?>
-                    </button>
+                        <?php echo esc_html__('下載 SQL 備份', 'ys-cart-woocommerce-import'); ?>
+                    </a>
+                    <?php // 大型資料庫的備援連結，同一個下載路由，瀏覽器直接存檔；不經過頁面，所以不解鎖還原。 ?>
+                    <a class="ys-cwci-btn ys-cwci-btn--ghost" href="#" data-ys-cwci-backup-direct>
+                        <span class="dashicons dashicons-download" aria-hidden="true"></span>
+                        <?php echo esc_html__('直接下載（大型資料庫）', 'ys-cart-woocommerce-import'); ?>
+                    </a>
                 </div>
-                <div class="ys-cwci-backups" data-ys-cwci-backups></div>
+                <p class="ys-cwci-import-form__note"><?php echo esc_html__('資料庫很大、一般下載沒有成功時，可以改按「直接下載（大型資料庫）」，由瀏覽器直接存檔，不先放進頁面。用這個方式下載不會解鎖還原；要還原請改用一般下載。', 'ys-cart-woocommerce-import'); ?></p>
+                <form class="ys-cwci-import-form" data-ys-cwci-restore>
+                    <label class="ys-cwci-field">
+                        <span><?php echo esc_html__('要還原的 SQL 備份檔', 'ys-cart-woocommerce-import'); ?></span>
+                        <input type="file" name="backup" accept=".sql" required>
+                    </label>
+                    <label class="ys-cwci-field">
+                        <span><?php echo esc_html__('輸入 RESTORE 確認覆蓋目前資料庫', 'ys-cart-woocommerce-import'); ?></span>
+                        <input type="text" name="confirm" autocomplete="off" spellcheck="false" required>
+                    </label>
+                    <button type="submit" class="ys-cwci-btn ys-cwci-btn--danger" data-ys-cwci-restore-submit disabled>
+                        <span class="dashicons dashicons-database-import" aria-hidden="true"></span>
+                        <?php echo esc_html__('上傳並還原', 'ys-cart-woocommerce-import'); ?>
+                    </button>
+                    <?php // 下載真的成功（伺服器回應成功、檔案完整）才解開還原。 ?>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('還原會覆蓋目前資料庫。請先在本頁按「下載 SQL 備份」留一份目前的資料，等下載完成（伺服器回應成功、檔案完整）之後才能還原；下載被拒、中途出錯或連不上時，還原會維持鎖住並顯示原因。檔案太大上傳不了時，請改用主機的資料庫工具還原。', 'ys-cart-woocommerce-import'); ?></p>
+                    <?php // 備份帶本站簽章，還原只接受本站下載、沒被改過的檔。 ?>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('這是本站搬站前的回復工具，不支援把備份還原到別的站：每份備份都帶本站的簽章，還原時只接受本站下載、內容沒被改過的檔。0.7.x 以前下載的舊備份沒有簽章，請改用主機的資料庫工具（例如 phpMyAdmin）匯入。', 'ys-cart-woocommerce-import'); ?></p>
+                    <?php // 已知限制。 ?>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('已知限制：備份只含資料表與資料，不含觸發器、預存程序與排程事件；還原後原本資料表上的觸發器會消失，有用到的話請在還原後自己重建。資料庫連線的字元集不是 utf8、utf8mb4、latin1 這類時（例如 big5、gbk），會拒絕下載與還原。同一個資料庫裡如果還有另一個網站（資料表前綴重疊），它的資料表不會被備份，也不會被還原；那個網站的資料表名稱如果和本站的核心資料表重疊、分辨不出來，下載與還原都會拒絕，請改用主機的資料庫工具。', 'ys-cart-woocommerce-import'); ?></p>
+                    <?php // 關卡只防疏失；快取外掛不要快取 wp-json。 ?>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('還原前的下載關卡只防操作疏失，請以實際存好的備份檔為準。有用 PWA 或快取外掛的網站，請把 wp-json 排除在快取外。', 'ys-cart-woocommerce-import'); ?></p>
+                    <?php // 已知限制，還原不檢查備份會不會帶進「另一個網站」。 ?>
+                    <p class="ys-cwci-import-form__note"><?php echo esc_html__('已知限制：還原時不會檢查備份會不會帶進「另一個網站」。備份裡如果有一張「本站前綴＋名稱＋_options」的表（例如 wp_x_options）而且裡面有網站網址（siteurl），還原後 wp_x_ 會被當成同庫的另一個網站；之後下載備份時，wp_x_ 開頭、又不是本站登記的資料表會被排除，這個前綴如果和本站的核心資料表重疊，下載會拒絕。遇到這種情況，請用主機的資料庫工具檢查這組資料表。', 'ys-cart-woocommerce-import'); ?></p>
+                </form>
+                <div class="ys-cwci-result" data-ys-cwci-restore-result hidden></div>
             </section>
 
             <section class="ys-cwci-card">
@@ -196,7 +267,7 @@ if (!$ys_cwci_chrome) {
                     <div>
                         <p class="ys-cwci-kicker"><?php echo esc_html__('步驟 2', 'ys-cart-woocommerce-import'); ?></p>
                         <h2><?php echo esc_html__('匯入到 YS CART', 'ys-cart-woocommerce-import'); ?></h2>
-                        <p><?php echo esc_html__('建議順序：先客戶、再商品、最後訂單。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p><?php echo esc_html__('建議順序：先客戶、再商品、然後訂單，最後訂閱。', 'ys-cart-woocommerce-import'); ?></p>
                     </div>
                 </div>
                 <form class="ys-cwci-import-form" data-ys-cwci-upload>
@@ -210,6 +281,7 @@ if (!$ys_cwci_chrome) {
                             <option value="customers"><?php echo esc_html__('客戶', 'ys-cart-woocommerce-import'); ?></option>
                             <option value="products"><?php echo esc_html__('商品', 'ys-cart-woocommerce-import'); ?></option>
                             <option value="orders"><?php echo esc_html__('訂單', 'ys-cart-woocommerce-import'); ?></option>
+                            <option value="subscriptions"><?php echo esc_html__('訂閱', 'ys-cart-woocommerce-import'); ?></option>
                         </select>
                     </label>
                     <fieldset class="ys-cwci-field ys-cwci-field--radios">
@@ -217,6 +289,53 @@ if (!$ys_cwci_chrome) {
                         <label><input type="radio" name="mode" value="skip" checked> <?php echo esc_html__('忽略已匯入', 'ys-cart-woocommerce-import'); ?></label>
                         <label><input type="radio" name="mode" value="overwrite"> <?php echo esc_html__('覆蓋已匯入', 'ys-cart-woocommerce-import'); ?></label>
                     </fieldset>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="customers products orders" hidden>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('忽略已匯入：已經匯入過的不照套件更新，只補新站空著的部分，新的照建。覆蓋已匯入：照這份套件更新已經匯入過的資料（新站改過的地方照各類的規則保留）。測試匯入後再匯一次（例如正式切換當天），會員、商品、訂單都要選「覆蓋已匯入」，舊站後來退款、完成的訂單才會跟著更新。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
+                    <?php // 0.8.0：各資料類型自己的匯入選項，選了該類型才顯示（admin.js toggleEntityOptions）。 ?>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="products" hidden>
+                        <label for="ys-cwci-temperature-layer-map"><?php echo esc_html__('運送類別對應溫層（選填）', 'ys-cart-woocommerce-import'); ?></label>
+                        <textarea id="ys-cwci-temperature-layer-map" name="temperature_layer_map" rows="3" spellcheck="false" placeholder="cold=mtl_chilled"></textarea>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('一行一組「WooCommerce 運送類別代稱=YS CART 溫層代號」，溫層代號是 default 或 mtl_ 開頭。一般商品照自己的運送類別指定；多規格與訂閱商品逐規格指定，規格沒設運送類別就用母商品的。對不上的不猜，寫進匯入報告。要先啟用多溫層外掛，沒啟用時只寫進報告、不指定。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="products" hidden>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('「覆蓋已匯入」的商品與規格：新站改過的欄位（名稱、價格、介紹、圖片、貨號、規格選項、停用等）保留新站的，新站刪掉的規格不會建回來，沒改過的照舊站寫，庫存照舊站（舊站「任何」規格拆開、共用一個庫存的規格除外：庫存與啟用狀態照新站的）；匯入報告列出保留了哪些商品的哪些欄位。這一版之前匯入的商品還沒有紀錄，第一次「覆蓋已匯入」會全部照舊站寫，新站改過的也會蓋掉；之後再匯入才會保留。新站開賣之後不要再用「覆蓋已匯入」匯商品，庫存會改回舊站的數字。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="customers orders" hidden>
+                        <label><input type="checkbox" name="issue_birthday_gift" value="1"> <?php echo esc_html__('照常發今年的生日禮', 'ys-cart-woocommerce-import'); ?></label>
+                        <?php // 照這個核心能做的只顯示一句：能註記今年已處理／不能註記且新站沒開生日禮／不能註記且開著。 ?>
+                        <?php $ys_cwci_gift_state = \YangSheep\YsCartWooImport\YsCart\YSCwciBirthday::optionState(); ?>
+                        <?php if ($ys_cwci_gift_state === 'mark') : ?>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('照常匯入會員空白的生日，已有的不動。不勾：今年的生日禮不發（匯入時註記今年已處理），明年起照店家的設定發。勾選：今年生日還在發放期間的會員會收到生日禮與通知信。', 'ys-cart-woocommerce-import'); ?></p>
+                        <?php elseif ($ys_cwci_gift_state === 'gift_off') : ?>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('照常匯入會員空白的生日，已有的不動。新站目前沒有開生日禮，這次補上生日的會員不會收到；之後打開生日禮時，生日在發放期間內的會員會收到生日禮與通知信。', 'ys-cart-woocommerce-import'); ?></p>
+                        <?php else : ?>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('這個 YS CART 核心版本不能略過今年的生日禮：不勾時這次不匯入生日，匯入報告會列出筆數；核心更新後用「忽略已匯入」再匯一次就會補上空白的生日，其他資料不動。勾選：照常匯入生日，今年生日還在發放期間的會員會收到生日禮與通知信。', 'ys-cart-woocommerce-import'); ?></p>
+                        <?php endif; ?>
+                    </div>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="customers orders" hidden>
+                        <label><input type="checkbox" name="keep_new_site_address" value="1"> <?php echo esc_html__('保留新站改過的地址', 'ys-cart-woocommerce-import'); ?></label>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('不勾（建議）：會員「更新」、訂單「覆蓋已匯入」時，帳單與收件地址照舊站寫，台灣地址的縣市、鄉鎮市區放到對的欄位。勾選：新站上改過的地址不覆寫，同一組的姓名、電話也一起保留，只把放錯欄的縣市、鄉鎮市區換到對的欄位，報告列出這些會員與訂單；新站已經上線、只是回頭修欄位時才勾。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="orders" hidden>
+                        <label><input type="checkbox" name="cancel_unpaid_history" value="1"> <?php echo esc_html__('整理歷史未付款訂單', 'ys-cart-woocommerce-import'); ?></label>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('不勾時，來源是待付款、沒有付款紀錄的舊訂單匯成「逾時取消」，顧客仍可重新付款；保留中（on-hold）與有付款紀錄的匯成「訂單異常」待對帳。勾選後，來源站停在待付款一類的舊訂單：來源是待付款或付款失敗、又沒有任何付款紀錄的匯成已取消，不會再出現重新付款；有交易編號、付款時間或金流回應交易編號的，以及保留中（on-hold）和其他狀態的，匯成「訂單異常」，在訂單備註與匯入報告標出，請對帳後再處理。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
+                    <div class="ys-cwci-field" data-ys-cwci-entity-only="subscriptions" hidden>
+                        <label><input type="checkbox" name="dry_run" value="1"> <?php echo esc_html__('只檢查，不寫入', 'ys-cart-woocommerce-import'); ?></label>
+                        <label for="ys-cwci-shipping-method-map"><?php echo esc_html__('運送方式對照（選填，一行一組「Woo 方式 id:實例 id=YS CART 物流方式 id」）', 'ys-cart-woocommerce-import'); ?></label>
+                        <textarea id="ys-cwci-shipping-method-map" name="shipping_method_map" rows="3" spellcheck="false" placeholder="flat_rate:3=ys_method_id"></textarea>
+                        <label for="ys-cwci-rebuild-subscriptions"><?php echo esc_html__('照這份套件重建（選填，YS CART 訂閱編號，用逗號分開）', 'ys-cart-woocommerce-import'); ?></label>
+                        <input type="text" id="ys-cwci-rebuild-subscriptions" name="rebuild_subscriptions" inputmode="numeric" spellcheck="false" placeholder="1201, 1202">
+                        <label><input type="checkbox" name="fulfillment_done" value="1"> <?php echo esc_html__('收件資料已在後台改好', 'ys-cart-woocommerce-import'); ?></label>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('重跑時，還在匯入閘門的訂閱會用這次匯出照第一次匯入的規則再算一遍，和新站那一筆比：數量、每期金額、商品、規格、週期、結束日、付款卡、金流、續約方式（自動或手動）、已綁好的收件資料任一不同，那筆擋下、不能放行，報告列出不同的項目（source_changed）。核對後要照舊站改，把那筆的編號填在這裡再匯一次：數量、金額、付款卡、金流、續約方式、結束日照這份套件改好，仍留在匯入閘門。只能重建還在匯入閘門、從沒放行過的訂閱；商品、規格、週期不同，或這次匯出照規則不能匯入的（source_not_importable）不能重建，請讓顧客在新站重新訂閱。收件資料匯入不能改：先到訂閱詳情頁改好，再勾「收件資料已在後台改好」。先勾「只檢查」跑一次，報告會寫 would_rebuild，不會改。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('先跑一次只檢查：每筆訂閱能不能匯入、不能的原因都會列在匯入報告，不會建立任何訂閱。訂閱要等客戶、商品、首筆訂單都匯入，信用卡也轉入之後再匯。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('匯出前先停來源站自動續扣（取消排程動作裡待處理的續扣，訂閱狀態不要改），並作廢顧客還能繳的 ATM／超商續約單。順序：停扣 → 匯出 → 對帳（來源站已扣到這一期的，先把下次扣款日改成下一期、回排程動作再取消一次，再重新匯出）→ 匯入（進閘門）→ 放行 → 驗證。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('匯入的訂閱一律進 YS CART 的匯入閘門（需要核心 3.0.6 以上，沒有時整批不匯入）：維持暫停、不扣款、不會被自動取消，顧客也不能自己恢復。看過匯入報告後到訂閱詳情頁按「放行」，或用 WP-CLI 的 subscription-release，都保留匯入時的下次扣款日。來源是保留中（on-hold）的，匯入報告會標 source_on_hold，請判斷後再放行。續約每期扣訂閱金額加新站算的運費：新站續約運費和 Woo 原運費不同的訂閱，subscription-release 預設不放行，列出兩個運費與每期差額，看過後加 --accept-shipping-diff 再放行，確認會記在匯入對應表。核心有放行前檢查時，訂閱詳情頁的「放行」也會問這個外掛，沒確認的一樣擋下（較早的核心沒有這項檢查，按之前請先看匯入報告的兩個運費）。讀不出來的不能用這個旗標，先用「忽略已匯入」再匯一次訂閱套件記下 Woo 原運費。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('要出貨的訂閱，進閘門後會用運送方式對照和來源站的收件人或超商門市，在 YS CART 建好收件資料；匯入報告每筆列出新站依物流設定算的續約運費和 Woo 原運費。對不到運送方式、收件資料不齊或核心拒絕的，那筆留在匯入閘門、不能放行，報告寫出原因代碼；補好對照（或在來源站補齊收件資料後重新匯出）再用「忽略已匯入」匯一次就會補綁，已綁好的不動。核心沒有收件資料綁定時不綁，報告會寫明。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('閘門拒絕時，這次剛建立的那筆會移到訂閱垃圾桶，這一批停下。請看匯入報告裡 hold_rejected 那一列人工核對，再按「執行下一批」從下一列繼續。', 'ys-cart-woocommerce-import'); ?></p>
+                        <p class="ys-cwci-import-form__note"><?php echo esc_html__('WooCommerce 的訂閱日期是 GMT，匯入時換成本站設定的站台時區時間；寫進訂閱與放行用的都是換算後的日期。', 'ys-cart-woocommerce-import'); ?></p>
+                    </div>
                     <button type="submit" class="ys-cwci-btn ys-cwci-btn--primary">
                         <span class="dashicons dashicons-upload" aria-hidden="true"></span>
                         <?php echo esc_html__('上傳並匯入', 'ys-cart-woocommerce-import'); ?>

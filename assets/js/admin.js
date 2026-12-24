@@ -17,7 +17,12 @@
     const uploadForm = root.querySelector('[data-ys-cwci-upload]');
     const uploadResult = root.querySelector('[data-ys-cwci-upload-result]');
     const statusText = root.querySelector('[data-ys-cwci-status-text]');
-    const backups = root.querySelector('[data-ys-cwci-backups]');
+    // 0.8.0：SQL 備份不落地（直接下載、上傳還原）＋搬站檔案存放位置卡片
+    const restoreForm = root.querySelector('[data-ys-cwci-restore]');
+    const restoreResult = root.querySelector('[data-ys-cwci-restore-result]');
+    const storageBody = root.querySelector('[data-ys-cwci-storage-body]');
+    const backupDownloadUrl = `${restUrl}/backups/download?_wpnonce=${encodeURIComponent(window.ysCwciAdmin.nonce)}`;
+    let backupDownloadedThisPage = false;
 
     let autoRunningJobId = null;
 
@@ -25,7 +30,26 @@
         customers: '客戶',
         products: '商品',
         orders: '訂單',
-        all: '全部'
+        subscriptions: '訂閱',
+        coupons: '優惠券',
+        all: '全部',
+        field_summary: '匯入摘要'
+    };
+
+    /* 客戶、訂單匯出：帶上「生日 meta key」欄位（逗號分開）；訂單、訂閱匯出：帶上「門市欄位來源」（一行一組）。
+       格式都由伺服器端再過濾；其他類型不帶。 */
+    const exportOptions = (entity) => {
+        const input = root.querySelector('[data-ys-cwci-birthday-keys]');
+        const keys = input ? String(input.value || '').split(',').map((key) => key.trim()).filter(Boolean) : [];
+        const storeInput = root.querySelector('[data-ys-cwci-store-sources]');
+        const sources = storeInput ? String(storeInput.value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+        const options = {};
+        if ((entity === 'customers' || entity === 'orders') && keys.length) { options.birthday_meta_keys = keys; }
+        if ((entity === 'orders' || entity === 'subscriptions') && sources.length) { options.pickup_store_sources = sources; }
+        const couponInput = root.querySelector('[data-ys-cwci-coupon-exclude]');
+        const codes = couponInput ? String(couponInput.value || '').split(',').map((code) => code.trim()).filter(Boolean) : [];
+        if (entity === 'coupons' && codes.length) { options.exclude_codes = codes; }
+        return options;
     };
 
     const typeLabels = {
@@ -70,6 +94,20 @@
         if (/\/jobs\/\d+\/run-next$/.test(path) && result?.status === 'reconciliation_required') {
             throw new Error('匯入已暫停，請確認上一批結果後再重試。');
         }
+        if (/\/jobs\/\d+\/run-next$/.test(path) && result?.status === 'temperature_retry_required') {
+            // 溫層寫入結果未證實：不在同一輪自動接著跑，請管理者再按一次（新的請求＝新程序）。
+            throw new Error('溫層寫入結果未證實，這一批已停下。請按「執行下一批」換新程序用同參數重跑，會先重送同一筆溫層再往下匯入。');
+        }
+        if (/\/jobs\/\d+\/run-next$/.test(path) && result?.status === 'meian_update_required') {
+            // 新站的美安外掛太舊：訂單匯入沒有開工（還沒改任何訂單），不自動接著跑。工作與套件都留著。
+            const detail = typeof result.message === 'string' ? result.message : '';
+            throw new Error(detail || '美安外掛的版本太舊，請先更新美安外掛，再匯入訂單。更新後按「執行下一批」接著匯入。');
+        }
+        if (/\/jobs\/\d+\/run-next$/.test(path) && result?.status === 'import_gate_hold_rejected') {
+            // 訂閱沒進匯入閘門：這一批停下交人工核對，不自動接著跑。伺服器的說明寫了那一筆有沒有移到垃圾桶。
+            const detail = typeof result.message === 'string' ? result.message : '';
+            throw new Error(detail || '有訂閱沒能進匯入閘門，這一批已停下。請看匯入報告裡 hold_rejected 那一列人工核對，再按「執行下一批」從下一列繼續。');
+        }
         return result;
     };
     const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -85,17 +123,6 @@
             return `${(value / 1024).toFixed(1)} KB`;
         }
         return `${(value / 1024 / 1024).toFixed(1)} MB`;
-    };
-
-    const formatDate = (value) => {
-        if (!value) {
-            return '';
-        }
-        const date = new Date(value);
-        if (Number.isNaN(date.getTime())) {
-            return value;
-        }
-        return date.toLocaleString();
     };
 
     const progressOf = (job) => {
@@ -187,13 +214,16 @@
             const success = Number(job.success_count || 0);
             const errors = Number(job.error_count || 0);
             const active = !isTerminal(status);
-            const download = job.file_name
+            // 0.8.0：伺服器只回 package_available（不回路徑）；套件過期刪除後就不顯示下載
+            const download = job.type === 'export' && job.package_available
                 ? `<a class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" href="${escapeHtml(restUrl)}/jobs/${Number(job.id)}/download?_wpnonce=${encodeURIComponent(window.ysCwciAdmin.nonce)}">
                     <span class="dashicons dashicons-download" aria-hidden="true"></span>下載
                 </a>`
                 : '';
-            const errorButton = errors > 0
-                ? `<button type="button" class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" data-ys-cwci-errors="${Number(job.id)}">錯誤</button>`
+            // 做完的匯入工作一律看得到匯入報告（欄位摘要：已匯入、略過與原因），沒有錯誤也一樣。
+            const hasReport = job.type === 'import' && isTerminal(status);
+            const errorButton = errors > 0 || hasReport
+                ? `<button type="button" class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" data-ys-cwci-errors="${Number(job.id)}">${hasReport ? '匯入報告' : '錯誤'}</button>`
                 : '';
 
             return `
@@ -238,104 +268,313 @@
             return [];
         });
 
-    const renderBackups = (items) => {
-        if (!backups) {
-            return;
+    /* ── 0.8.0 SQL 備份：直接下載到電腦（主機不留檔）；還原時上傳 .sql 並輸入 RESTORE ── */
+    const showRestoreResult = (html) => {
+        if (restoreResult) {
+            restoreResult.hidden = false;
+            restoreResult.innerHTML = html;
         }
-
-        if (!Array.isArray(items) || !items.length) {
-            backups.innerHTML = `
-                <div class="ys-cwci-empty ys-cwci-empty--compact">
-                    <strong>尚未建立備份</strong>
-                    <span>匯入前建議先建立 SQL 備份。</span>
-                </div>
-            `;
-            return;
-        }
-
-        backups.innerHTML = items.map((backup) => {
-            const file = String(backup.file || '');
-            const downloadUrl = `${restUrl}/backups/${encodeURIComponent(file)}/download?_wpnonce=${encodeURIComponent(window.ysCwciAdmin.nonce)}`;
-            return `
-                <article class="ys-cwci-backup">
-                    <div>
-                        <strong>${escapeHtml(file)}</strong>
-                        <span>${escapeHtml(formatBytes(backup.size))} · ${escapeHtml(formatDate(backup.created_at))}</span>
-                    </div>
-                    <div class="ys-cwci-backup__actions">
-                        <a class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" href="${escapeHtml(downloadUrl)}">
-                            <span class="dashicons dashicons-download" aria-hidden="true"></span>下載
-                        </a>
-                        <button type="button" class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" data-ys-cwci-backup-restore="${escapeHtml(file)}">還原</button>
-                        <button type="button" class="ys-cwci-btn ys-cwci-btn--danger ys-cwci-btn--sm" data-ys-cwci-backup-delete="${escapeHtml(file)}">刪除</button>
-                    </div>
-                </article>
-            `;
-        }).join('');
     };
 
-    const loadBackups = () => api(`${apiPath}/backups`)
-        .then((data) => {
-            renderBackups(data.backups || []);
-            return data.backups || [];
-        })
-        .catch((error) => {
-            if (backups) {
-                backups.innerHTML = `<div class="ys-cwci-alert is-error">${escapeHtml(error.message || '無法讀取備份。')}</div>`;
-            }
-            return [];
+    /*
+     * 「還原前要先下載」的關卡，只有下載真的成功才解鎖。
+     * 頁面自己取回備份：HTTP 200、檔頭是本外掛的備份、檔尾是完成標記加上目前的 v2 簽章行，才存檔並解鎖。
+     * 被拒（前綴重疊、字元集不安全、權限）、中途出錯或連不上時維持鎖住並顯示白話原因。
+     * 關卡以最近一次下載為準：每次開始下載先鎖住。整份備份會先放在瀏覽器裡再存檔。
+     */
+    const BACKUP_HEAD = '-- YS CART WC import SQL backup\n';
+    const BACKUP_COMPLETE_TAIL = /\n-- YS CART WC import SQL backup complete\n-- ys-cwci-sig: v2 [a-f0-9]{64}\n$/;
+    let backupDownloadBusy = false;
+
+    const setBackupGate = (open) => {
+        backupDownloadedThisPage = open;
+        const submit = restoreForm ? restoreForm.querySelector('[data-ys-cwci-restore-submit]') : null;
+        if (submit) {
+            submit.disabled = !open;
+        }
+        root.querySelectorAll('[data-wz="backup"]').forEach((button) => {
+            button.disabled = !open;
         });
-
-    const createBackup = async (button) => {
-        setBusy(button, true);
-        setStatus('正在建立 SQL 備份');
-        try {
-            const result = await api(`${apiPath}/backups`, { method: 'POST' });
-            if (result.error) {
-                throw new Error(result.message || '建立備份失敗。');
-            }
-            setStatus(`備份已建立：${result.backup?.file || ''}`);
-            await loadBackups();
-        } catch (error) {
-            setStatus(error.message || '建立備份失敗。');
-        } finally {
-            setBusy(button, false);
-        }
     };
 
-    const deleteBackup = async (file, button) => {
-        if (!window.confirm(`確定要刪除備份？\n${file}`)) {
+    // 伺服器訊息經過 esc_html（WP 的錯誤 JSON）；解回一般文字，畫面插入時再跳脫一次。
+    const plainServerText = (value) => String(value ?? '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&quot;/g, '"')
+        .replace(/&#0?39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const backupRefusalReason = async (response) => {
+        let message = '';
+        try {
+            const body = JSON.parse(await response.text());
+            message = plainServerText(body && body.message);
+        } catch (error) {
+            message = '';
+        }
+        return message || `伺服器沒有回傳備份（HTTP ${Number(response.status) || 0}），請重新整理頁面後再試一次。`;
+    };
+
+    const backupFilename = (response) => {
+        const match = /filename="([^"]+)"/.exec(String(response.headers.get('Content-Disposition') || ''));
+        return match && /^[A-Za-z0-9._-]+\.sql$/.test(match[1]) ? match[1] : 'ys-cwci-backup.sql';
+    };
+
+    const isCompleteBackupBlob = async (blob) => {
+        const head = await blob.slice(0, BACKUP_HEAD.length).text();
+        const tail = await blob.slice(Math.max(0, blob.size - 512)).text();
+        return head === BACKUP_HEAD && BACKUP_COMPLETE_TAIL.test(tail);
+    };
+
+    const saveBackupBlob = (blob, filename) => {
+        const url = window.URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.hidden = true;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => window.URL.revokeObjectURL(url), 60000);
+    };
+
+    // 精靈的下載按鈕把結果寫在精靈的訊息區；手動模式寫在還原區塊下方。
+    const showBackupDownloadResult = (link, html) => {
+        const wizardBox = link && typeof link.closest === 'function' ? link.closest('[data-ys-cwci-wizard]') : null;
+        const wizardLog = wizardBox ? wizardBox.querySelector('[data-wz-log]') : null;
+        if (wizardLog) {
+            wizardLog.hidden = false;
+            wizardLog.innerHTML = html;
             return;
         }
-        setBusy(button, true);
+        showRestoreResult(html);
+    };
+
+    const downloadBackup = async (link) => {
+        if (backupDownloadBusy) {
+            return;
+        }
+        backupDownloadBusy = true;
+        setBackupGate(false);
+        setBusy(link, true);
+        setStatus('正在產生並下載 SQL 備份，完成前請不要關閉頁面');
         try {
-            await api(`${apiPath}/backups/${encodeURIComponent(file)}`, { method: 'DELETE' });
-            setStatus('備份已刪除');
-            await loadBackups();
+            let response;
+            try {
+                response = await fetch(backupDownloadUrl, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { 'X-WP-Nonce': window.ysCwciAdmin.nonce, Accept: 'application/json, application/sql' }
+                });
+            } catch (networkError) {
+                throw new Error('連不上伺服器，備份沒有下載。請確認網路連線後再試一次。');
+            }
+            if (response.status !== 200) {
+                throw new Error(await backupRefusalReason(response));
+            }
+            let blob;
+            try {
+                blob = await response.blob();
+            } catch (readError) {
+                throw new Error('備份下載到一半中斷了，檔案不完整。請再按一次「下載 SQL 備份」。');
+            }
+            if (!(await isCompleteBackupBlob(blob))) {
+                throw new Error('下載的備份不完整（可能是伺服器產生備份時中途出錯），請再按一次「下載 SQL 備份」。');
+            }
+            saveBackupBlob(blob, backupFilename(response));
+            setBackupGate(true);
+            setStatus('SQL 備份下載完成，請確認瀏覽器已存好檔案');
+            showBackupDownloadResult(link, '<strong>SQL 備份下載完成</strong><span>請確認瀏覽器已存好檔案；現在可以還原。</span>');
         } catch (error) {
-            setStatus(error.message || '刪除備份失敗。');
+            setBackupGate(false);
+            const reason = (error && error.message) || '備份沒有下載成功。';
+            setStatus(`備份沒有下載成功，還原仍然鎖住：${reason}`);
+            showBackupDownloadResult(link, `<strong>備份沒有下載成功，還原仍然鎖住</strong><span>${escapeHtml(reason)}</span>`);
         } finally {
-            setBusy(button, false);
+            backupDownloadBusy = false;
+            setBusy(link, false);
         }
     };
 
-    const restoreBackup = async (file, button) => {
-        const confirmText = window.prompt(`還原會覆蓋目前資料庫資料。\n若確定要還原 ${file}，請輸入 RESTORE`);
+    const restoreUpload = async (form) => {
+        const data = new FormData(form);
+        const file = data.get('backup');
+        const confirmText = String(data.get('confirm') || '').trim();
+        const submit = form.querySelector('[data-ys-cwci-restore-submit]');
+
+        if (!backupDownloadedThisPage) {
+            showRestoreResult('<strong>請先按「下載 SQL 備份」並等它下載完成，留一份目前的資料，再還原。</strong>');
+            return;
+        }
+        if (!file || !file.name) {
+            showRestoreResult('<strong>請選擇要還原的 SQL 備份檔。</strong>');
+            return;
+        }
         if (confirmText !== 'RESTORE') {
+            showRestoreResult('<strong>請在確認欄輸入 RESTORE（全大寫）才能還原。</strong>');
+            return;
+        }
+        if (!window.confirm(`還原會覆蓋目前資料庫資料。\n確定要用 ${file.name} 還原？`)) {
             setStatus('已取消還原');
             return;
         }
-        setBusy(button, true);
-        setStatus('正在還原 SQL 備份');
+
+        data.set('confirm', 'RESTORE');
+        setBusy(submit, true);
+        setStatus('正在上傳並還原 SQL 備份');
+        showRestoreResult('<strong>還原中，請不要關閉頁面…</strong>');
         try {
-            const result = await api(`${apiPath}/backups/${encodeURIComponent(file)}/restore`, {
+            const response = await fetch(`${restUrl}/backups/restore`, {
                 method: 'POST',
-                data: { confirm: 'RESTORE' }
+                credentials: 'same-origin',
+                headers: { 'X-WP-Nonce': window.ysCwciAdmin.nonce },
+                body: data
             });
-            setStatus(`還原完成，已執行 ${Number(result.restored?.statements || 0)} 個 SQL statements`);
+            const result = await response.json();
+            if (result.code) {
+                throw new Error(result.message || '還原失敗。');
+            }
+            const tables = Number(result.restored?.tables || 0);
+            const rows = Number(result.restored?.rows || 0);
+            const warnings = Array.isArray(result.restored?.warnings) ? result.restored.warnings : [];
+            showRestoreResult(`<strong>還原完成</strong><span>已換回 ${tables} 張資料表、${rows} 筆資料。請重新整理頁面確認資料；若被登出，請重新登入。</span>${warnings.map((warning) => `<span>${escapeHtml(String(warning))}</span>`).join('')}`);
+            setStatus('還原完成');
+            form.reset();
         } catch (error) {
-            setStatus(error.message || '還原備份失敗。');
+            showRestoreResult(`<strong>還原失敗</strong><span>${escapeHtml(error.message || '請確認檔案是本外掛下載的完整備份。')}</span>`);
+            setStatus(error.message || '還原失敗。');
         } finally {
+            setBusy(submit, false);
+        }
+    };
+
+    /* ── 0.8.0 搬站檔案存放位置：只顯示白話狀態與數量，不顯示伺服器路徑 ── */
+    const storagePlacementText = {
+        override: ['使用你指定的位置', '放在 wp-config.php 的 YS_CWCI_PRIVATE_DIR 那個資料夾裡的 ys-cwci-private 子資料夾。'],
+        outside: ['放在網站根目錄外', '網站網址讀不到這個位置。'],
+        uploads: ['放在上傳資料夾內的私有資料夾', '資料夾名稱不可猜，而且已實測網站讀不到裡面的檔案。'],
+        blocked: ['已停止寫入搬站檔案', '找不到確定安全的位置，匯出與上傳套件暫時不能用；SQL 備份的下載與還原不受影響。']
+    };
+
+    const storageReasonText = {
+        network_subsite: '這是多站網路的子站，不使用網站根目錄外的位置。',
+        subdirectory_install: 'WordPress 裝在子目錄，網站根目錄外的位置可能仍在網站範圍內。',
+        outside_inside_webroot: '網站根目錄的上一層仍在網站讀得到的範圍內。',
+        outside_parent_public: '網站根目錄的上一層本身也是對外網站（有首頁檔）。',
+        outside_other_wordpress: '網站根目錄的上一層還有別的 WordPress（共用主機），不混放檔案。',
+        outside_owner_mismatch: '上一層的 ys-cwci-private 資料夾屬於別的網站，或本站的安全金鑰換過。',
+        outside_not_dedicated: '上一層已經有一個 ys-cwci-private 資料夾，裡面有別的檔，不是本外掛建的，不接手。',
+        outside_symlink: '上一層的 ys-cwci-private 是捷徑（symlink），可能指到別的地方，不使用。',
+        outside_owner_uid: '上一層的 ys-cwci-private 資料夾的擁有者不是網站程式的執行帳號，不使用。',
+        outside_not_writable: '網站根目錄的上一層沒有寫入權限。',
+        outside_unavailable: '無法判斷網站根目錄的位置。',
+        unproven: '上傳資料夾內的位置還沒實測過，請按「重新檢查」。',
+        unknown: '實測結果無法判斷（連對照檔也讀不到，可能是 CDN、防火牆或主機設定），不使用上傳資料夾。',
+        open: '實測發現網站讀得到上傳資料夾內的檔案（主機沒有擋），不能放在這裡。',
+        owner_mismatch: '上傳資料夾內的私有資料夾屬於別的網站，或本站的安全金鑰換過。',
+        override_missing: 'YS_CWCI_PRIVATE_DIR 指定的資料夾不存在。請先自己建好這個資料夾，外掛不會替你建。',
+        override_unsafe_location: 'YS_CWCI_PRIVATE_DIR 指到網站根目錄、wp-content、上傳資料夾，或它們的上層，不能使用。請改指到網站根目錄外的專用資料夾。',
+        override_not_dedicated: 'YS_CWCI_PRIVATE_DIR 那個資料夾裡已經有 ys-cwci-private，裡面有別的檔，不是本外掛建的，不接手。',
+        override_symlink: 'YS_CWCI_PRIVATE_DIR 那個資料夾裡的 ys-cwci-private 是捷徑（symlink），不使用。',
+        override_owner_uid: 'YS_CWCI_PRIVATE_DIR 那個資料夾裡的 ys-cwci-private 擁有者不是網站程式的執行帳號，不使用。',
+        override_not_writable: 'YS_CWCI_PRIVATE_DIR 指定的資料夾沒有寫入權限。',
+        override_owner_mismatch: 'YS_CWCI_PRIVATE_DIR 那個資料夾裡的 ys-cwci-private 屬於別的網站，或本站的安全金鑰換過。',
+        override_unproven: 'YS_CWCI_PRIVATE_DIR 指在網站讀得到的範圍內，還沒實測過，請按「重新檢查」。',
+        override_public: 'YS_CWCI_PRIVATE_DIR 指的位置實測讀得到，不能使用。',
+        override_unknown: 'YS_CWCI_PRIVATE_DIR 指的位置實測結果無法判斷，不能使用。'
+    };
+
+    const renderStorage = (data) => {
+        if (!storageBody) {
+            return;
+        }
+        const diagnosis = data?.diagnosis || {};
+        const placement = String(diagnosis.placement || 'blocked');
+        const [title, desc] = storagePlacementText[placement] || storagePlacementText.blocked;
+        const ttl = Number(data?.ttl_hours || 24);
+        const legacy = data?.legacy || {};
+        const legacyFiles = Number(legacy.files || 0) + Number(legacy.sql_files || 0);
+        const parts = [`
+            <article class="ys-cwci-backup">
+                <div>
+                    <strong>${escapeHtml(title)}</strong>
+                    <span>${escapeHtml(desc)} 套件保存 ${ttl} 小時。</span>
+                </div>
+            </article>`];
+
+        if (placement === 'blocked') {
+            const reasons = [];
+            const overrideCode = String(diagnosis.override || 'not_set');
+            if (overrideCode !== 'not_set') {
+                reasons.push(storageReasonText[overrideCode] || overrideCode);
+            } else {
+                reasons.push(storageReasonText[String(diagnosis.outside || '')] || String(diagnosis.outside || ''));
+                reasons.push(storageReasonText[String(diagnosis.uploads || '')] || String(diagnosis.uploads || ''));
+            }
+            parts.push(`
+                <div class="ys-cwci-alert is-error">
+                    <strong>原因</strong>
+                    ${reasons.filter(Boolean).map((reason) => `<span>${escapeHtml(reason)}</span>`).join('')}
+                    <span>處理方式：在 wp-config.php 加上 define('YS_CWCI_PRIVATE_DIR', '網站根目錄外、已建好的資料夾'); 後按「重新檢查」（外掛會在那個資料夾裡建 ys-cwci-private 子資料夾，不動資料夾裡其他東西），或請主機商擋下上傳資料夾內的 .zip 讀取。</span>
+                </div>`);
+        }
+
+        if (legacyFiles > 0) {
+            parts.push(`
+                <ul class="ys-cwci-guidance">
+                    <li class="ys-cwci-guidance__warn">
+                        <strong>上傳資料夾內還有舊版（0.7.x）留下的 ${legacyFiles} 個搬站檔案（約 ${escapeHtml(formatBytes(legacy.bytes))}）。</strong>
+                        這些檔案可能被直接下載，建議立刻刪除。
+                        <button type="button" class="ys-cwci-btn ys-cwci-btn--danger ys-cwci-btn--sm" data-ys-cwci-storage-purge>全部刪除</button>
+                    </li>
+                </ul>`);
+        }
+        if (Number(legacy.unmanaged || 0) > 0) {
+            parts.push(`<ul class="ys-cwci-guidance"><li>舊資料夾裡另有 ${Number(legacy.unmanaged)} 個不是本外掛建立的檔案，不會自動刪除，請自行確認。</li></ul>`);
+        }
+
+        storageBody.innerHTML = parts.join('');
+    };
+
+    const loadStorage = () => api(`${apiPath}/storage/status`)
+        .then((data) => {
+            renderStorage(data);
+            return data;
+        })
+        .catch((error) => {
+            if (storageBody) {
+                storageBody.innerHTML = `<div class="ys-cwci-alert is-error">${escapeHtml(error.message || '無法讀取檔案存放位置。')}</div>`;
+            }
+            return null;
+        });
+
+    const recheckStorage = async (button) => {
+        setBusy(button, true);
+        setStatus('重新檢查檔案存放位置');
+        try {
+            renderStorage(await api(`${apiPath}/storage/recheck`, { method: 'POST' }));
+            setStatus('檔案存放位置已更新');
+        } catch (error) {
+            setStatus(error.message || '重新檢查失敗');
+        } finally {
+            setBusy(button, false);
+        }
+    };
+
+    const purgeLegacyStorage = async (button) => {
+        if (!window.confirm('確定要刪除舊版留下的所有搬站檔案與 SQL 備份？刪除後無法復原。')) {
+            return;
+        }
+        setBusy(button, true);
+        try {
+            renderStorage(await api(`${apiPath}/storage/legacy-purge`, { method: 'POST' }));
+            setStatus('舊版檔案已刪除');
+        } catch (error) {
+            setStatus(error.message || '刪除失敗');
             setBusy(button, false);
         }
     };
@@ -386,19 +625,55 @@
         }
     };
 
-    const showErrors = async (id, button) => {
+    /* 報告列的種類（伺服器的 entity 是單數）。 */
+    const reportEntityLabels = {
+        customer: '客戶', product: '商品', variant: '規格', order: '訂單', subscription: '訂閱', coupon: '優惠券', token: '卡片',
+        field_summary: '匯入摘要', job: '工作', mail: '通知信', digital_file: '下載檔', backup_restore: '資料庫還原'
+    };
+
+    /* 匯入報告／錯誤：每列一句店家看得懂的話（伺服器組好的 text，不寫客戶個資），一頁 200 列可翻頁，整份可下載 CSV。 */
+    const showErrors = async (id, button, page = 1) => {
         setBusy(button, true);
         const panel = root.querySelector(`[data-ys-cwci-job-details="${id}"]`);
         try {
-            const errors = await api(`${apiPath}/jobs/${id}/errors`);
+            const result = await api(`${apiPath}/jobs/${id}/errors?page=${Math.max(1, Number(page) || 1)}`);
+            const rows = Array.isArray(result?.rows) ? result.rows : [];
+            const current = Math.max(1, Number(result?.page || 1));
+            const pages = Math.max(1, Number(result?.pages || 1));
+            const total = Math.max(0, Number(result?.total ?? rows.length));
             if (panel) {
                 panel.hidden = false;
-                panel.innerHTML = Array.isArray(errors) && errors.length
-                    ? errors.map((error) => `<div class="ys-cwci-error-line"><strong>${escapeHtml(entityLabels[error.entity] || error.entity || '工作')} ${escapeHtml(error.source_id || '')}</strong><span>${escapeHtml(error.message || '')}</span></div>`).join('')
+                const lines = rows.length
+                    ? rows.map((row) => `<div class="ys-cwci-error-line"><strong>${escapeHtml(reportEntityLabels[row.entity] || entityLabels[row.entity] || row.entity || '工作')} ${escapeHtml(row.source_id || '')}</strong><span>${escapeHtml(row.text || row.message || '')}</span></div>`).join('')
                     : '<div class="ys-cwci-error-line">沒有回傳錯誤內容。</div>';
+                const pagerButton = (attrs, label) => `<button type="button" class="ys-cwci-btn ys-cwci-btn--ghost ys-cwci-btn--sm" ${attrs}>${label}</button>`;
+                const pager = `<div class="ys-cwci-report-pager"><span>共 ${total} 列${pages > 1 ? `，第 ${current}／${pages} 頁` : ''}</span>`
+                    + (current > 1 ? pagerButton(`data-ys-cwci-errors-page="${Number(id)}" data-page="${current - 1}"`, '上一頁') : '')
+                    + (current < pages ? pagerButton(`data-ys-cwci-errors-page="${Number(id)}" data-page="${current + 1}"`, '下一頁') : '')
+                    + (total > 0 ? pagerButton(`data-ys-cwci-errors-csv="${Number(id)}"`, '下載 CSV') : '')
+                    + '</div>';
+                panel.innerHTML = pager + lines;
             }
         } catch (error) {
             setStatus(error.message || `#${id} 讀取錯誤失敗`);
+        } finally {
+            setBusy(button, false);
+        }
+    };
+
+    /* 整份報告存成 CSV（伺服器組好，不寫客戶姓名、電話、地址、Email）。 */
+    const downloadReportCsv = async (id, button) => {
+        setBusy(button, true);
+        try {
+            const result = await api(`${apiPath}/jobs/${id}/errors-csv`);
+            const csv = typeof result?.csv === 'string' ? result.csv : '';
+            if (csv === '') {
+                throw new Error(`#${id} 的匯入報告是空的`);
+            }
+            saveBackupBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), String(result.filename || `ys-cart-wc-import-job-${id}-report.csv`));
+            setStatus(`#${id} 匯入報告已存成 CSV（${Number(result.rows || 0)} 列）`);
+        } catch (error) {
+            setStatus(error.message || `#${id} 下載匯入報告失敗`);
         } finally {
             setBusy(button, false);
         }
@@ -410,10 +685,11 @@
         const autoRunButton = event.target.closest('[data-ys-cwci-auto-run]');
         const refreshButton = event.target.closest('[data-ys-cwci-refresh]');
         const errorButton = event.target.closest('[data-ys-cwci-errors]');
-        const backupCreateButton = event.target.closest('[data-ys-cwci-backup-create]');
-        const backupRefreshButton = event.target.closest('[data-ys-cwci-backup-refresh]');
-        const backupDeleteButton = event.target.closest('[data-ys-cwci-backup-delete]');
-        const backupRestoreButton = event.target.closest('[data-ys-cwci-backup-restore]');
+        const errorPageButton = event.target.closest('[data-ys-cwci-errors-page]');
+        const errorCsvButton = event.target.closest('[data-ys-cwci-errors-csv]');
+        const backupDownloadLink = event.target.closest('[data-ys-cwci-backup-download], [data-wz-backup-download]');
+        const storageRecheckButton = event.target.closest('[data-ys-cwci-storage-recheck]');
+        const storagePurgeButton = event.target.closest('[data-ys-cwci-storage-purge]');
 
         if (exportButton) {
             const entity = exportButton.getAttribute('data-ys-cwci-export');
@@ -421,7 +697,7 @@
             setStatus(`建立 ${entityLabels[entity] || entity} 匯出工作`);
             api(`${apiPath}/export-jobs`, {
                 method: 'POST',
-                data: { entity, options: {} }
+                data: { entity, options: exportOptions(entity) }
             }).then((job) => {
                 const jobId = Number(job?.id || 0);
                 setStatus(`${entityLabels[entity] || entity} 匯出工作已建立，開始自動執行`);
@@ -448,35 +724,97 @@
 
         if (refreshButton) {
             setBusy(refreshButton, true);
-            Promise.all([loadCapabilities(), loadJobs(), loadBackups()]).finally(() => setBusy(refreshButton, false));
+            Promise.all([loadCapabilities(), loadJobs(), loadStorage()]).finally(() => setBusy(refreshButton, false));
         }
 
         if (errorButton) {
             showErrors(Number(errorButton.getAttribute('data-ys-cwci-errors')), errorButton);
         }
 
-        if (backupCreateButton) {
-            createBackup(backupCreateButton);
+        if (errorPageButton) {
+            showErrors(Number(errorPageButton.getAttribute('data-ys-cwci-errors-page')), errorPageButton, Number(errorPageButton.getAttribute('data-page')));
         }
 
-        if (backupRefreshButton) {
-            setBusy(backupRefreshButton, true);
-            loadBackups().finally(() => setBusy(backupRefreshButton, false));
+        if (errorCsvButton) {
+            downloadReportCsv(Number(errorCsvButton.getAttribute('data-ys-cwci-errors-csv')), errorCsvButton);
         }
 
-        if (backupDeleteButton) {
-            deleteBackup(backupDeleteButton.getAttribute('data-ys-cwci-backup-delete'), backupDeleteButton);
+        if (backupDownloadLink) {
+            // 攔下連結導覽，改由頁面取回備份；HTTP 200 而且內容完整才存檔並解開還原關卡。
+            event.preventDefault();
+            downloadBackup(backupDownloadLink);
         }
 
-        if (backupRestoreButton) {
-            restoreBackup(backupRestoreButton.getAttribute('data-ys-cwci-backup-restore'), backupRestoreButton);
+        if (storageRecheckButton) {
+            recheckStorage(storageRecheckButton);
+        }
+
+        if (storagePurgeButton) {
+            purgeLegacyStorage(storagePurgeButton);
         }
     });
 
+    // 「直接下載（大型資料庫）」用同一個下載網址（權限、nonce、字元集檢查相同），
+    // 但沒有任何點擊處理：瀏覽器照連結串流存檔，不經過頁面，所以不會解鎖還原。
+    root.querySelectorAll('[data-ys-cwci-backup-download], [data-ys-cwci-backup-direct]').forEach((link) => {
+        link.setAttribute('href', backupDownloadUrl);
+    });
+
+    if (restoreForm) {
+        restoreForm.addEventListener('submit', (event) => {
+            event.preventDefault();
+            restoreUpload(restoreForm);
+        });
+    }
+
+    /* 0.8.0 手動模式：各資料類型自己的匯入選項（訂閱乾跑與運送方式對照、訂單歷史未付單、客戶與訂單的生日禮與保留新站改過的地址、商品溫層對照）。上傳端點用不到，送出前先拿掉。 */
+    const manualImportOptions = (data, entity) => {
+        const extras = {};
+        const dryRun = data.get('dry_run');
+        const cancelUnpaid = data.get('cancel_unpaid_history');
+        const issueBirthdayGift = data.get('issue_birthday_gift');
+        const keepNewSiteAddress = data.get('keep_new_site_address');
+        const layerText = String(data.get('temperature_layer_map') || '');
+        const shippingText = String(data.get('shipping_method_map') || '');
+        const rebuildText = String(data.get('rebuild_subscriptions') || '');
+        const fulfillmentDone = data.get('fulfillment_done');
+        ['dry_run', 'cancel_unpaid_history', 'issue_birthday_gift', 'keep_new_site_address', 'temperature_layer_map', 'shipping_method_map', 'rebuild_subscriptions', 'fulfillment_done'].forEach((key) => data.delete(key));
+        if (entity === 'subscriptions' && dryRun) { extras.dry_run = true; }
+        if (entity === 'subscriptions') {
+            const shippingMap = parsePairs(shippingText);
+            if (Object.keys(shippingMap).length) { extras.shipping_method_map = shippingMap; }
+            /* 照這份套件重建：YS CART 訂閱編號，用逗號、空白或換行分開；不是正整數的略過，伺服器端會再過濾一次。 */
+            const rebuild = rebuildText.split(/[\s,，、]+/).filter((part) => /^[1-9][0-9]{0,9}$/.test(part)).map(Number);
+            if (rebuild.length) {
+                extras.rebuild_subscriptions = [...new Set(rebuild)];
+                if (fulfillmentDone) { extras.fulfillment_done = true; }
+            }
+        }
+        if (entity === 'orders' && cancelUnpaid) { extras.cancel_unpaid_history = true; }
+        if (['customers', 'orders'].includes(entity) && issueBirthdayGift) { extras.issue_birthday_gift = true; }
+        if (['customers', 'orders'].includes(entity) && keepNewSiteAddress) { extras.keep_new_site_address = true; }
+        if (entity === 'products') {
+            const map = parsePairs(layerText);
+            if (Object.keys(map).length) { extras.temperature_layer_map = map; }
+        }
+        return extras;
+    };
+
+    /* 一行一組「鍵=值」；格式不對的行略過，伺服器端會再過濾一次。 */
+    const parsePairs = (text) => {
+        const map = {};
+        String(text || '').split(/\r?\n/).forEach((line) => {
+            const parts = line.split('=').map((part) => String(part || '').trim());
+            if (parts.length === 2 && parts[0] && parts[1]) { map[parts[0]] = parts[1]; }
+        });
+        return map;
+    };
+
     /* v0.7.0 手動模式：建立匯入工作（含 mode 與訂單狀態選項） */
-    const manualCreateImport = (entity, fileInfo, mode, statusSel, button) => {
+    const manualCreateImport = (entity, fileInfo, mode, statusSel, button, extras = {}) => {
         const options = {
-            file_path: fileInfo.file_path,
+            ...extras,
+            package_ref: fileInfo.package_ref, // 0.8.0：不透明代號，伺服器端再對照實際位置
             source_fingerprint: fileInfo.fingerprint,
             mode: mode === 'overwrite' ? 'overwrite' : 'skip'
         };
@@ -488,13 +826,14 @@
         return api(`${apiPath}/import-jobs`, { method: 'POST', data: { entity, options } })
             .then((job) => {
                 const jobId = Number(job?.id || 0);
-                setStatus(`${entityLabels[entity] || entity} 匯入工作已建立，開始自動執行`);
+                const warning = job?.warning ? `。${String(job.warning)}` : '';
+                setStatus(`${entityLabels[entity] || entity} 匯入工作已建立，開始自動執行${warning}`);
                 return loadJobs().then(() => (jobId > 0 ? autoRun(jobId, button) : undefined));
             });
     };
 
     /* v0.7.0 手動模式：訂單狀態選擇（預設全選；未對應狀態詢問對應） */
-    const manualRenderStatusPicker = (data, fileInfo, mode) => {
+    const manualRenderStatusPicker = (data, fileInfo, mode, extras = {}) => {
         if (!uploadResult) { return; }
         const statuses = Array.isArray(data.statuses) ? data.statuses : [];
         const ysStatuses = Array.isArray(data.ys_statuses) ? data.ys_statuses : [];
@@ -533,7 +872,7 @@
                 map[String(select.getAttribute('data-manual-map'))] = String(select.value);
             });
             uploadResult.innerHTML = '<strong>開始匯入…</strong>';
-            manualCreateImport('orders', fileInfo, mode, { include, map }, confirmButton)
+            manualCreateImport('orders', fileInfo, mode, { include, map }, confirmButton, extras)
                 .catch((error) => {
                     uploadResult.textContent = error.message || '匯入失敗。';
                     setStatus(error.message || '匯入工作建立失敗');
@@ -541,13 +880,24 @@
         }, { once: true });
     };
 
+    /* 0.8.0：選了哪種資料類型，就只顯示那種的匯入選項（屬性可以用空格列多種） */
+    const toggleEntityOptions = (form) => {
+        const entity = String(form.querySelector('select[name="entity"]')?.value || '');
+        form.querySelectorAll('[data-ys-cwci-entity-only]').forEach((node) => {
+            node.hidden = !String(node.getAttribute('data-ys-cwci-entity-only') || '').split(' ').includes(entity);
+        });
+    };
+
     if (uploadForm) {
+        toggleEntityOptions(uploadForm);
+        uploadForm.querySelector('select[name="entity"]')?.addEventListener('change', () => toggleEntityOptions(uploadForm));
         uploadForm.addEventListener('submit', (event) => {
             event.preventDefault();
             const data = new FormData(uploadForm);
             const entity = data.get('entity');
             const mode = String(data.get('mode') || 'skip'); // v0.7.0 覆蓋/忽略
             data.delete('mode'); // upload 端點不需要
+            const extras = manualImportOptions(data, entity);
             const submitButton = uploadForm.querySelector('button[type="submit"]');
 
             setBusy(submitButton, true);
@@ -577,7 +927,7 @@
                     }
 
                     const fileInfo = {
-                        file_path: packageInfo.file_path,
+                        package_ref: String(packageInfo.package_ref || ''),
                         fingerprint: packageInfo.manifest.source.site_url_hash
                     };
 
@@ -586,19 +936,19 @@
                         setStatus('掃描套件內的訂單狀態');
                         return api(`${apiPath}/packages/order-statuses`, {
                             method: 'POST',
-                            data: { file_path: fileInfo.file_path }
+                            data: { package_ref: fileInfo.package_ref }
                         }).then((statusData) => {
                             const list = Array.isArray(statusData.statuses) ? statusData.statuses : [];
                             if (!list.length) {
-                                return manualCreateImport(entity, fileInfo, mode, null, submitButton);
+                                return manualCreateImport(entity, fileInfo, mode, null, submitButton, extras);
                             }
-                            manualRenderStatusPicker(statusData, fileInfo, mode);
+                            manualRenderStatusPicker(statusData, fileInfo, mode, extras);
                             setStatus('請選擇要匯入的訂單狀態');
                             return undefined;
                         });
                     }
 
-                    return manualCreateImport(entity, fileInfo, mode, null, submitButton);
+                    return manualCreateImport(entity, fileInfo, mode, null, submitButton, extras);
                 })
                 .catch((error) => {
                     if (uploadResult) {
@@ -777,12 +1127,15 @@
             const name = `wz-mode-${step.key}`;
             const skipChecked = this.retryMode !== 'overwrite' ? 'checked' : '';
             const overChecked = this.retryMode === 'overwrite' ? 'checked' : '';
+            const overLabel = step.entity === 'products' ? '覆蓋已匯入（以套件資料更新；新站改過的商品欄位保留）' : '覆蓋已匯入（以套件資料更新）';
             return `
                 <fieldset class="ys-cwci-wizard__mode">
                     <legend>已匯入過的資料</legend>
                     <label><input type="radio" name="${name}" data-wz-mode value="skip" ${skipChecked}> 忽略已匯入（不更動既有資料）</label>
-                    <label><input type="radio" name="${name}" data-wz-mode value="overwrite" ${overChecked}> 覆蓋已匯入（以套件資料更新）</label>
-                </fieldset>`;
+                    <label><input type="radio" name="${name}" data-wz-mode value="overwrite" ${overChecked}> ${overLabel}</label>
+                </fieldset>${['customers', 'products', 'orders'].includes(step.entity) ? `
+                <p class="ys-cwci-wizard__desc">忽略已匯入：已經匯入過的不照套件更新，只補新站空著的部分，新的照建。覆蓋已匯入：照這份套件更新已經匯入過的資料（新站改過的地方照各類的規則保留）。測試匯入後再匯一次（例如正式切換當天），會員、商品、訂單都要選「覆蓋已匯入」，舊站後來退款、完成的訂單才會跟著更新。</p>` : ''}${step.entity === 'products' ? `
+                <p class="ys-cwci-wizard__desc">這一版之前匯入的商品還沒有紀錄，第一次「覆蓋已匯入」會全部照舊站寫，新站改過的也會蓋掉；之後再匯入才會保留。新站開賣之後不要再用「覆蓋已匯入」匯商品，庫存會改回舊站的數字。</p>` : ''}`;
         },
 
         panelMode() {
@@ -826,11 +1179,15 @@
                 return;
             }
             if (step.kind === 'backup') {
+                // 0.8.0：備份直接下載到電腦，主機上不留檔；還原要在「手動模式」上傳這份檔案並輸入 RESTORE。
                 p.innerHTML = `
-                    <p class="ys-cwci-wizard__desc">匯入會寫入資料庫。<strong>強烈建議先建立 SQL 備份</strong>，若結果不符預期可在「手動模式」一鍵還原。</p>
-                    <button type="button" class="ys-cwci-btn ys-cwci-btn--primary" data-wz="backup">
-                        <span class="dashicons dashicons-database-export" aria-hidden="true"></span> 建立 SQL 備份並繼續
-                    </button>
+                    <p class="ys-cwci-wizard__desc">匯入會寫入資料庫。<strong>強烈建議先下載一份 SQL 備份到你的電腦</strong>（主機上不會留下備份檔）。若結果不符預期，可到「手動模式」上傳這份備份並輸入 RESTORE 還原。</p>
+                    <div class="ys-cwci-actions">
+                        <a class="ys-cwci-btn ys-cwci-btn--primary" href="${escapeHtml(backupDownloadUrl)}" data-wz-backup-download>
+                            <span class="dashicons dashicons-database-export" aria-hidden="true"></span> 下載 SQL 備份
+                        </a>
+                        <button type="button" class="ys-cwci-btn ys-cwci-btn--ghost" data-wz="backup" ${backupDownloadedThisPage ? '' : 'disabled'}>已存好備份，下一步</button>
+                    </div>
                     <div class="ys-cwci-wizard__log" data-wz-log hidden></div>`;
                 return;
             }
@@ -864,12 +1221,13 @@
                 return;
             }
             if (step.kind === 'done') {
+                // 工作有錯誤就標「需處理」（包括商品已匯入、舊說明軸卻清不掉的列），摘要不會看起來全部成功。
                 const rows = Object.entries(this.results).map(([entity, r]) => `
                     <li>
                         <strong>${escapeHtml(entityLabels[entity] || entity)}</strong>：
                         ${r.skipped ? '已略過' : `成功 ${Number(r.success || 0)} 筆、錯誤 ${Number(r.errors || 0)} 筆${Number(r.skippedCount || 0) > 0 ? `、狀態略過 ${Number(r.skippedCount)} 筆` : ''}`}
                         ${r.downloadUrl ? ` · <a href="${escapeHtml(r.downloadUrl)}">下載套件</a>` : ''}
-                        ${Number(r.errors || 0) > 0 ? ' · 詳見手動模式工作紀錄' : ''}
+                        ${Number(r.errors || 0) > 0 ? ' · 需處理，詳見手動模式工作紀錄' : ''}
                     </li>`).join('');
                 const wooNote = (this.caps && this.caps.woocommerce && this.flow !== 'export')
                     ? '<li class="ys-cwci-guidance__warn"><strong>WooCommerce 仍啟用：</strong>驗證資料無誤後請停用 WooCommerce，再依「搬家指引」調整商品網址前綴。</li>'
@@ -925,14 +1283,14 @@
         },
 
         /* ── v0.7.0 訂單狀態選擇（預設全選 + 未對應詢問） ── */
-        async ordersStatusPrompt(filePath) {
+        async ordersStatusPrompt(packageRef) {
             if (this.ordersStatus && this.autopilot) {
                 this.log('全部重試：沿用上次的訂單狀態選擇。');
                 return this.ordersStatus;
             }
             let data;
             try {
-                data = await api(`${apiPath}/packages/order-statuses`, { method: 'POST', data: { file_path: filePath } });
+                data = await api(`${apiPath}/packages/order-statuses`, { method: 'POST', data: { package_ref: packageRef } });
             } catch (error) {
                 this.log(`狀態掃描失敗（${error.message || error}），將匯入全部狀態。`);
                 return { include: [], map: {} };
@@ -991,13 +1349,17 @@
         },
 
         /* ── v0.7.0 匯入工作（direct 的 import 階段 / import 流程共用） ── */
-        async createAndRunImport(entity, filePath, fingerprint, mode, statusSel) {
-            const options = { file_path: filePath, source_fingerprint: fingerprint, wizard: this.flow, mode };
+        async createAndRunImport(entity, packageRef, fingerprint, mode, statusSel) {
+            if (!packageRef) {
+                throw new Error('找不到套件（可能已過期刪除），請重新匯出或重新上傳。');
+            }
+            const options = { package_ref: packageRef, source_fingerprint: fingerprint, wizard: this.flow, mode };
             if (entity === 'orders' && statusSel) {
                 if (Array.isArray(statusSel.include) && statusSel.include.length) { options.status_include = statusSel.include; }
                 if (statusSel.map && Object.keys(statusSel.map).length) { options.status_map = statusSel.map; }
             }
             const importJob = await api(`${apiPath}/import-jobs`, { method: 'POST', data: { entity, options } });
+            if (importJob?.warning) { this.log(String(importJob.warning)); }
             const done = await this.runJobToEnd(Number(importJob.id), `匯入${entityLabels[entity]}`);
             if (String(done.status) !== 'completed') {
                 throw new Error(`匯入未完成（${statusLabels[done.status] || done.status}）`);
@@ -1011,14 +1373,14 @@
             this.log(`匯入完成：成功 ${Number(done.success_count || 0)} 筆、錯誤 ${Number(done.error_count || 0)} 筆${Number(cursor.skipped || 0) > 0 ? `、狀態略過 ${Number(cursor.skipped)} 筆` : ''}`);
         },
 
-        async directImportPhase(step, filePath, mode) {
+        async directImportPhase(step, packageRef, mode) {
             let statusSel = null;
             if (step.entity === 'orders') {
-                statusSel = await this.ordersStatusPrompt(filePath);
+                statusSel = await this.ordersStatusPrompt(packageRef);
                 this.ordersStatus = statusSel;
             }
             this.progress(0, '建立匯入工作…');
-            await this.createAndRunImport(step.entity, filePath, String(window.ysCwciAdmin.siteFingerprint || ''), mode, statusSel);
+            await this.createAndRunImport(step.entity, packageRef, String(window.ysCwciAdmin.siteFingerprint || ''), mode, statusSel);
         },
 
         async runEntityStep(step, button) {
@@ -1042,7 +1404,7 @@
                         this.results[entity] = { success: Number(doneExport.success_count || 0), errors: Number(doneExport.error_count || 0), downloadUrl };
                         this.log('套件已就緒，可於完成頁下載。');
                     } else {
-                        await this.directImportPhase(step, String(doneExport.file_path || ''), mode);
+                        await this.directImportPhase(step, String(doneExport.package_ref || ''), mode);
                     }
                 } else if (step.kind === 'import') {
                     const fileInput = this.panel.querySelector('[data-wz-file]');
@@ -1060,12 +1422,13 @@
                     const packageInfo = await uploadResponse.json();
                     if (packageInfo.code) { throw new Error(packageInfo.message || '上傳失敗。'); }
                     this.log(`套件已上傳（來源：${packageInfo.manifest?.source?.site_url || '來源站'}）`);
+                    const packageRef = String(packageInfo.package_ref || '');
                     let statusSel = null;
                     if (entity === 'orders') {
-                        statusSel = await this.ordersStatusPrompt(packageInfo.file_path);
+                        statusSel = await this.ordersStatusPrompt(packageRef);
                         this.ordersStatus = statusSel;
                     }
-                    await this.createAndRunImport(entity, packageInfo.file_path, packageInfo.manifest.source.site_url_hash, mode, statusSel);
+                    await this.createAndRunImport(entity, packageRef, packageInfo.manifest.source.site_url_hash, mode, statusSel);
                 }
                 this.running = false;
                 this.saveState();
@@ -1109,7 +1472,7 @@
                         this.log(`匯出已接續完成：成功 ${Number(done.success_count || 0)} 筆，接著匯入…`);
                         this.running = false; // 狀態選擇需要互動
                         const mode = (job.opts && job.opts.mode === 'overwrite') ? 'overwrite' : this.retryMode;
-                        await this.directImportPhase(step, String(done.file_path || ''), mode);
+                        await this.directImportPhase(step, String(done.package_ref || ''), mode);
                     } else if (job.type === 'export') {
                         const downloadUrl = `${restUrl}/jobs/${Number(done.id)}/download?_wpnonce=${encodeURIComponent(window.ysCwciAdmin.nonce)}`;
                         this.results[entity] = { success: Number(done.success_count || 0), errors: Number(done.error_count || 0), downloadUrl };
@@ -1194,6 +1557,10 @@
 
     if (wizardRoot && wizard) {
         wizardRoot.addEventListener('click', async (event) => {
+            if (event.target.closest('[data-wz-backup-download]')) {
+                // 下載由外層的點擊處理接手（downloadBackup），下載成功才解開「已存好備份，下一步」。
+                return;
+            }
             const btn = event.target.closest('[data-wz]');
             if (!btn) { return; }
             const action = btn.getAttribute('data-wz');
@@ -1212,18 +1579,9 @@
                 wizard.saveState();
                 if (wizard._statusResolve) { wizard._statusResolve(selection); }
             }
-            if (action === 'backup') {
-                setBusy(btn, true);
-                try {
-                    const result = await api(`${apiPath}/backups`, { method: 'POST' });
-                    if (result.error) { throw new Error(result.message || '建立備份失敗。'); }
-                    wizard.log(`備份已建立：${result.backup?.file || ''}`);
-                    await loadBackups();
-                    wizard.next();
-                } catch (error) {
-                    wizard.log(`備份失敗：${error.message || error}`);
-                    setBusy(btn, false);
-                }
+            if (action === 'backup' && backupDownloadedThisPage) {
+                // 0.8.0：備份已由瀏覽器直接下載（主機不留檔），這裡只前進到下一步。下載成功過才前進。
+                wizard.next();
             }
             if (action === 'run-entity') {
                 wizard.runEntityStep(step, btn);
@@ -1235,7 +1593,7 @@
     try { storedMode = window.localStorage.getItem(MODE_KEY) || 'wizard'; } catch (e) { /* 預設精靈 */ }
     applyMode(storedMode);
 
-    Promise.all([loadCapabilities(), loadJobs(), loadBackups()]).then(() => {
+    Promise.all([loadCapabilities(), loadJobs(), loadStorage()]).then(() => {
         // 精靈需要 capabilities 決定流程 — 再抓一次（renderCapabilities 沒回傳資料）
         return api(`${apiPath}/capabilities`);
     }).then((caps) => {

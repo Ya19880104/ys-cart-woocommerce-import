@@ -102,6 +102,13 @@ final class RestController
             'methods' => 'GET',
             'callback' => [new JobController(), 'getErrors'],
             'permission_callback' => [Permission::class, 'admin'],
+            'args' => ['page' => ['type' => 'integer', 'minimum' => 1, 'required' => false]],
+        ]);
+
+        register_rest_route($namespace, $prefix . '/jobs/(?P<id>\d+)/errors-csv', [
+            'methods' => 'GET',
+            'callback' => [new JobController(), 'getErrorsCsv'],
+            'permission_callback' => [Permission::class, 'admin'],
         ]);
 
         register_rest_route($namespace, $prefix . '/jobs/(?P<id>\d+)/cancel', [
@@ -113,7 +120,7 @@ final class RestController
         register_rest_route($namespace, $prefix . '/jobs/(?P<id>\d+)/download', [
             'methods' => 'GET',
             'callback' => [new JobController(), 'download'],
-            // v0.2.4 Reviewer #3 fix: GET endpoint 改用 adminDownload (要求 nonce-query-arg)
+            // v0.2.4 fix: GET endpoint 改用 adminDownload (要求 nonce-query-arg)
             // 防 CSRF — `<iframe src="/.../download">` 借 admin session 觸發 readfile()
             'permission_callback' => [Permission::class, 'adminDownload'],
         ]);
@@ -137,34 +144,37 @@ final class RestController
             'permission_callback' => [Permission::class, 'admin'],
         ]);
 
-        register_rest_route($namespace, $prefix . '/backups', [
-            'methods' => 'GET',
-            'callback' => [new BackupController(), 'list'],
-            'permission_callback' => [Permission::class, 'admin'],
-        ]);
-
-        register_rest_route($namespace, $prefix . '/backups', [
-            'methods' => 'POST',
-            'callback' => [new BackupController(), 'create'],
-            'permission_callback' => [Permission::class, 'admin'],
-        ]);
-
-        register_rest_route($namespace, $prefix . '/backups/(?P<file>[A-Za-z0-9._-]+)', [
-            'methods' => 'DELETE',
-            'callback' => [new BackupController(), 'delete'],
-            'permission_callback' => [Permission::class, 'admin'],
-        ]);
-
-        register_rest_route($namespace, $prefix . '/backups/(?P<file>[A-Za-z0-9._-]+)/restore', [
-            'methods' => 'POST',
-            'callback' => [new BackupController(), 'restore'],
-            'permission_callback' => [Permission::class, 'admin'],
-        ]);
-
-        register_rest_route($namespace, $prefix . '/backups/(?P<file>[A-Za-z0-9._-]+)/download', [
+        // 0.8.0：SQL 備份不落地 — 只剩「當場下載」與「上傳還原」，主機上沒有備份列表可列、可刪。
+        // 下載與還原同一道 databaseAdmin（GET 也要 nonce；不吃核心委派）。
+        register_rest_route($namespace, $prefix . '/backups/download', [
             'methods' => 'GET',
             'callback' => [new BackupController(), 'download'],
-            'permission_callback' => [Permission::class, 'adminDownload'],
+            'permission_callback' => [Permission::class, 'databaseAdmin'],
+        ]);
+
+        register_rest_route($namespace, $prefix . '/backups/restore', [
+            'methods' => 'POST',
+            'callback' => [new BackupController(), 'restore'],
+            'permission_callback' => [Permission::class, 'databaseAdmin'],
+        ]);
+
+        // 0.8.0：搬站檔案的存放位置（狀態、重新檢查、舊目錄全部刪除）
+        register_rest_route($namespace, $prefix . '/storage/status', [
+            'methods' => 'GET',
+            'callback' => [new StorageController(), 'status'],
+            'permission_callback' => [Permission::class, 'admin'],
+        ]);
+
+        register_rest_route($namespace, $prefix . '/storage/recheck', [
+            'methods' => 'POST',
+            'callback' => [new StorageController(), 'recheck'],
+            'permission_callback' => [Permission::class, 'admin'],
+        ]);
+
+        register_rest_route($namespace, $prefix . '/storage/legacy-purge', [
+            'methods' => 'POST',
+            'callback' => [new StorageController(), 'legacyPurge'],
+            'permission_callback' => [Permission::class, 'admin'],
         ]);
     }
 

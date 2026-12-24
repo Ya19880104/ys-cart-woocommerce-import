@@ -26,12 +26,13 @@ final class DownloadPermissionBackfiller
             try {
                 $this->backfillOne($jobId, $fingerprint, $orderId, $permission);
             } catch (Throwable $e) {
+                // 報告只留權限編號與固定原因碼：例外原文（資料庫、其他外掛）與整筆權限資料都不寫。
                 (new ErrorRepository())->record(
                     $jobId,
                     'download_permission',
                     (string)($permission['source_permission_id'] ?? ''),
-                    $e->getMessage(),
-                    $permission
+                    'download_permission_failed',
+                    []
                 );
             }
         }
@@ -55,8 +56,8 @@ final class DownloadPermissionBackfiller
                 $jobId,
                 'download_permission',
                 $sourcePermissionId,
-                'YS CART digital file map is missing for Woo source_download_id.',
-                $permission + ['source_download_id' => $sourceDownloadId]
+                'digital_file_map_missing',
+                ['fields' => ['product_id', 'download_id']]
             );
             return;
         }
@@ -89,7 +90,8 @@ final class DownloadPermissionBackfiller
         $createdAt = $this->mysqlDate((string)($permission['access_granted'] ?? '')) ?: current_time('mysql');
         $status = ($expiresAt !== null && strtotime($expiresAt) < time()) ? 'expired' : 'active';
 
-        $wpdb->insert(
+        // 沒寫進去就丟出來：上面的迴圈記 download_permission_failed，不當作已補上。
+        $written = $wpdb->insert(
             "{$prefix}download_permissions",
             [
                 'customer_id' => (int)$order->customer_id,
@@ -107,6 +109,9 @@ final class DownloadPermissionBackfiller
             ],
             ['%d', '%d', '%d', '%d', '%s', '%d', '%d', '%s', '%s', '%s', '%s', '%s']
         );
+        if ($written === false) {
+            throw new \RuntimeException('download_permission_write_failed');
+        }
     }
 
     private function downloadLimit(string $remaining, int $downloadCount): int

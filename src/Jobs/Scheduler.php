@@ -11,7 +11,7 @@ final class Scheduler
 
     public function enqueue(int $jobId): void
     {
-        // v0.2.4 CRITICAL fix (Reviewer #4 dormant bug):
+        // v0.2.4 CRITICAL fix (dormant bug):
         // 原 ['job_id' => $jobId] associative array、Action Scheduler 透過
         // call_user_func_array 把整 array 當單一 arg 傳給 listener →
         // JobRunner::runScheduledJob 收到 array、(int)$array = 1 → 每個

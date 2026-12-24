@@ -13,7 +13,7 @@ final class OrderSourceRepository
     public static function fingerprintForStorage(string $fingerprint): string
     {
         $fingerprint = trim($fingerprint);
-        if (preg_match('/^[a-f0-9]{64}$/i', $fingerprint) === 1) {
+        if (preg_match('/^[a-f0-9]{64}\z/i', $fingerprint) === 1) {
             $binary = hex2bin(strtolower($fingerprint));
             if (is_string($binary) && strlen($binary) === 32) {
                 return $binary;
@@ -54,21 +54,21 @@ final class OrderSourceRepository
      * 用 INSERT ... ON DUPLICATE KEY UPDATE 對抗 uk_source_order 跟 uk_order_platform
      * unique constraint、race-safe。
      *
-     * **v0.2.1 nit B3 PII 注意**：source_meta 內含 billing_email（PII）。雖然 YS order
+     * **PII 注意**：source_meta 內含 billing_email 與生日 birthday（PII；刪訂單時整列刪掉，見 deleteByYsOrderId()）。雖然 YS order
      * 本身已存 email、不算二次洩漏、但 GDPR 刪除使用者訂單時需**一併清此表**對應 row、
      * 否則 source_meta 會殘留 email。建議未來 YS core 提供 hook 讓 import plugin 在
      * order 刪除時 cascade delete source row（或於 ys_ec_orders ON DELETE 之外用
      * application-level 監聽 ys_ec_order_deleted action）。
      */
-    public function upsertWooOrder(int $orderId, string $fingerprint, array $record): void
+    public function upsertWooOrder(int $orderId, string $fingerprint, array $record): bool
     {
         if ($orderId <= 0 || !$this->tableExists()) {
-            return;
+            return true;
         }
 
         $sourceOrderId = trim((string)($record['source_id'] ?? ''));
         if ($sourceOrderId === '') {
-            return;
+            return true;
         }
 
         global $wpdb;
@@ -79,9 +79,11 @@ final class OrderSourceRepository
             'status' => (string)($record['status'] ?? ''),
             'currency' => (string)($record['currency'] ?? ''),
             'billing_email' => (string)($record['billing_email'] ?? ''),
-        ];
+        ] + YSCwciMigrationFields::orderAttribution($record) // 用過的優惠券代碼、utm_source、utm_campaign（附加資料，不影響金額）
+            + YSCwciBirthday::sourceMeta($record)[0] // 訂單上的生日（Y-m-d；舊站沒填或格式不對就沒有這個鍵）
+            + YSCwciMigrationFields::trackingSource($record); // 物流商（例如黑貓）、舊站另一個不同的物流單號
 
-        $wpdb->query($wpdb->prepare(
+        $written = $wpdb->query($wpdb->prepare(
             "INSERT INTO {$table}
                 (order_id, source_platform, source_site_fingerprint, source_order_id, source_order_number, source_order_number_norm, source_created_at, imported_at, source_meta, created_at, updated_at)
              VALUES
@@ -108,6 +110,8 @@ final class OrderSourceRepository
             $now,
             $now
         ));
+
+        return $written !== false;
     }
 
     /**
@@ -131,6 +135,21 @@ final class OrderSourceRepository
         global $wpdb;
         $deleted = $wpdb->delete($this->table(), ['order_id' => $orderId], ['%d']);
         return is_int($deleted) ? $deleted : 0;
+    }
+
+    /**
+     * 刪掉指向這張 YS 訂單的 WooCommerce 來源列（給「新站確定沒有這張單、來源列卻指著它」用）。
+     * 表不在、編號不合法回 true（沒有要刪的）；刪除那一句失敗回 false。
+     */
+    public function unlinkOrder(int $orderId): bool
+    {
+        if ($orderId <= 0 || !$this->tableExists()) {
+            return true;
+        }
+
+        global $wpdb;
+
+        return $wpdb->delete($this->table(), ['order_id' => $orderId, 'source_platform' => self::PLATFORM], ['%d', '%s']) !== false;
     }
 
     /**
@@ -163,7 +182,8 @@ final class OrderSourceRepository
         }
 
         $table = $this->table();
-        self::$tableExists = (string)$wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table;
+        // 表名照字面比：LIKE 裡的 _ 和 % 是萬用字元，先跳脫，排在前面的別張表才不會被當成這張。
+        self::$tableExists = (string)$wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) === $table;
         return self::$tableExists;
     }
 
@@ -182,7 +202,7 @@ final class OrderSourceRepository
     /**
      * Source-created-at 字串 → MySQL DATETIME。
      *
-     * v0.2.1 nit B2 修正：之前 `strtotime($date)` 對無 tz 字串依賴 server tz、
+     * 0.2.1 修正：之前 `strtotime($date)` 對無 tz 字串依賴 server tz、
      * gmdate 又強制 UTC、parse 跟 output 不一致。改用 DateTimeImmutable + UTC
      * fallback、無 tz 字串視同 UTC（manifest 慣例）、有 tz 字串保留語意。
      *

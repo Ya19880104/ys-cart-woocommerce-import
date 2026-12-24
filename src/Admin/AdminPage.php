@@ -6,6 +6,7 @@ namespace YangSheep\YsCartWooImport\Admin;
 defined('ABSPATH') || exit;
 
 use YangSheep\YsCartWooImport\Rest\RestController;
+use YangSheep\YsCartWooImport\Security\YSCwciStorageMaintenance;
 
 final class AdminPage
 {
@@ -108,6 +109,14 @@ final class AdminPage
 
     public function render(): void
     {
+        // 沒有 WP-Cron 的站，打開外掛後台頁時補做到期清除。
+        try {
+            YSCwciStorageMaintenance::sweepExpired();
+        } catch (\Throwable $e) {
+            // 清除失敗不擋畫面；殘留的檔交給下一次清除。
+            unset($e);
+        }
+
         // v0.7.1：匯入工具是「獨立外掛」— 可在無 YS CART 環境使用、不屬於 YS CART 選單，
         // 一律以自身獨立 UI 渲染（移除 v0.5.0 的條件式 YSAdminApp 包裹）。
         // 配合核心 >= 2.52.31 已將本頁列入 WP-native 排除清單（不載 YS CSS / 不進 takeover）。

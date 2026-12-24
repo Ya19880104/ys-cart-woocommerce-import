@@ -1,21 +1,21 @@
-# AI / MCP Skill Contract Draft
+# MCP Skill Contract Draft
 
 更新日期：2026-05-22
 
-這份文件是未來讓 AI assistant 透過 MCP 或自動化工具協助 WooCommerce -> YS CART 移轉的預留規格。它不是目前必須安裝的 MCP server，也不是授權功能；只是外掛端提供穩定 REST contract 與操作邊界，讓未來 AI 能安全接上。
+這份文件是未來讓助理程式透過 MCP 或其他自動化工具協助 WooCommerce -> YS CART 移轉的預留規格。它不是目前必須安裝的 MCP server，也不是授權功能；只是外掛端提供穩定 REST contract 與操作邊界，讓未來的助理程式能安全接上。
 
 ## 設計目標
 
-- AI 先偵測能力，再決定可執行的工作。
+- 助理程式先偵測能力，再決定可執行的工作。
 - 匯出端不依賴 YS CART。
 - 匯入端不依賴 WooCommerce。
 - 所有大量工作都走 job + batch，不走 `admin-ajax.php`。
-- AI 不直接改 DB，不直接讀寫任意檔案。
-- AI 只透過 WordPress REST + nonce/capability 執行。
+- 助理程式不直接改 DB，不直接讀寫任意檔案。
+- 助理程式只透過 WordPress REST + nonce/capability 執行。
 
 ## 能力偵測
 
-AI 或 MCP client 第一個呼叫：
+助理程式或 MCP client 第一個呼叫：
 
 current YS CART Core 的 canonical base 是：
 
@@ -47,8 +47,8 @@ contract 完全相同。
 - `can_export = true` 才顯示 Woo export 操作。
 - `can_import = true` 才顯示 YS import 操作。
 - `can_direct_transfer = true` 才能提供同站直接移轉建議。
-- 若只有 WooCommerce，AI 只能協助匯出。
-- 若只有 YS CART，AI 只能協助匯入。
+- 若只有 WooCommerce，助理程式只能協助匯出。
+- 若只有 YS CART，助理程式只能協助匯入。
 
 ## REST 工作流程
 
@@ -67,7 +67,7 @@ contract 完全相同。
 }
 ```
 
-`max_total` 是測試用限量參數。正式匯出可省略，但 AI 應先用小批次做 smoke test。
+`max_total` 是測試用限量參數。正式匯出可省略，但助理程式應先用小批次做 smoke test。
 
 ### 建立匯入 job
 
@@ -90,7 +90,7 @@ contract 完全相同。
 
 `POST /wp-json/ys-ecommerce-headless/v1/admin/woocommerce-import/jobs/{id}/run-next`
 
-AI 應重複呼叫直到 job status 為：
+助理程式應重複呼叫直到 job status 為：
 
 - `completed`
 - `failed`
@@ -104,7 +104,7 @@ AI 應重複呼叫直到 job status 為：
 
 `GET /wp-json/ys-ecommerce-headless/v1/admin/woocommerce-import/jobs/{id}/errors`
 
-## 建議 AI Skill 行為
+## 建議 Skill 行為
 
 Skill 名稱建議：
 
@@ -216,7 +216,7 @@ Skill 必須遵守：
 - 不接受未授權 public import/export。
 - 不提供任意路徑下載。
 - ZIP upload 必須通過 manifest validation。
-- AI 回覆中不應顯示絕對主機路徑、nonce、cookie、完整授權碼或其他 secret。
+- 助理程式的回覆中不應顯示絕對主機路徑、nonce、cookie、完整授權碼或其他 secret。
 
 ## 未來可加強項目
 

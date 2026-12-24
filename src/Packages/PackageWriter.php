@@ -8,19 +8,30 @@ defined('ABSPATH') || exit;
 use RuntimeException;
 use ZipArchive;
 use YangSheep\YsCartWooImport\Security\ProtectedDirectory;
+use YangSheep\YsCartWooImport\Security\YSCwciPrivateStorage;
 
+/**
+ * 匯出套件的工作檔與 zip。
+ *
+ * 0.8.0：位置一律向 YSCwciPrivateStorage 要（私有根的 packages 區）；拿不到位置就丟例外，
+ * 不再退回 uploads。套件代號只收伺服器產生的 32 hex。zip 成功後立刻刪掉工作目錄。
+ */
 final class PackageWriter
 {
     private string $dir;
 
+    /** @param string|null $dir 只給測試指定暫存目錄用；正式流程一律傳 null。 */
     public function __construct(?string $dir = null)
     {
         if ($dir === null) {
-            $upload = wp_upload_dir();
-            $dir = trailingslashit((string)$upload['basedir']) . 'ys-cart-wc-import';
+            $storage = YSCwciPrivateStorage::current();
+            $dir = $storage->ensureArea(YSCwciPrivateStorage::AREA_PACKAGES);
+            if ($dir === '') {
+                throw new RuntimeException($storage->blockedMessage());
+            }
+        } else {
+            ProtectedDirectory::ensure($dir, ['.zip', '.json', '.jsonl']);
         }
-
-        ProtectedDirectory::ensure($dir, ['.zip', '.json', '.jsonl']);
 
         $this->dir = rtrim($dir, '/\\');
     }
@@ -58,10 +69,11 @@ final class PackageWriter
 
     public function resetPackage(string $packageId): void
     {
-        $base = $this->workingDir($packageId);
-        foreach (glob($base . '/*') ?: [] as $file) {
-            if (is_file($file) && !unlink($file)) {
-                throw new RuntimeException('Unable to reset package working file.');
+        $base = $this->dir . '/' . $this->safePackageId($packageId);
+        if (is_dir($base)) {
+            YSCwciPrivateStorage::removeTree($base);
+            if (is_dir($base)) {
+                throw new RuntimeException('Unable to reset package working directory.');
             }
         }
 
@@ -78,10 +90,7 @@ final class PackageWriter
         }
 
         $base = $this->workingDir($packageId);
-        // v0.2.4 path traversal fix (Reviewer #5):
-        // 原 zip path 直接拼 $packageId、未 sanitize。createImportJob/createDirectJob 都接受
-        // caller-controlled $options['package_id']、若送 "../../../tmp/evil" 會寫到 upload dir
-        // 外。對齊 resetPackage()/workingDir() 既有 safePackageId() 使用慣例。
+        // v0.2.4 path traversal fix；0.8.0 起代號只收 32 hex。
         $zipPath = $this->dir . '/' . $this->safePackageId($packageId) . '.zip';
         $zip = new ZipArchive();
 
@@ -89,14 +98,29 @@ final class PackageWriter
             throw new RuntimeException('Unable to create package zip.');
         }
 
-        foreach (glob($base . '/*') ?: [] as $file) {
-            if (is_file($file)) {
-                $zip->addFile($file, basename($file));
+        foreach (YSCwciPrivateStorage::entries($base) as $name) {
+            $file = $base . '/' . $name;
+            if (is_file($file) && self::isPackageEntry($name)) {
+                $zip->addFile($file, $name);
             }
         }
 
-        $zip->close();
+        if (!$zip->close()) {
+            @unlink($zipPath);
+            throw new RuntimeException('Unable to write package zip.');
+        }
+        @chmod($zipPath, 0600);
+
+        // 工作檔的內容都已在 zip 裡：打包成功就刪掉整個工作目錄。
+        YSCwciPrivateStorage::removeTree($base);
+
         return $zipPath;
+    }
+
+    private static function isPackageEntry(string $name): bool
+    {
+        return PackageReader::isSafeEntryName($name)
+            && ($name === 'manifest.json' || str_ends_with($name, '.jsonl'));
     }
 
     private function workingPath(string $packageId, string $fileName): string
@@ -106,16 +130,20 @@ final class PackageWriter
 
     private function workingDir(string $packageId): string
     {
-        $safe = $this->safePackageId($packageId);
-        $path = $this->dir . '/' . $safe;
-
-        ProtectedDirectory::ensure($path, ['.json', '.jsonl']);
+        $path = $this->dir . '/' . $this->safePackageId($packageId);
+        if (!is_dir($path) && !@mkdir($path, 0700, true) && !is_dir($path)) {
+            throw new RuntimeException('Unable to create package working directory.');
+        }
 
         return $path;
     }
 
     private function safePackageId(string $packageId): string
     {
-        return preg_replace('/[^A-Za-z0-9_-]/', '', $packageId) ?: wp_generate_uuid4();
+        if (!YSCwciPrivateStorage::isRef($packageId)) {
+            throw new RuntimeException('Invalid package id. Please create a new export job.');
+        }
+
+        return $packageId;
     }
 }

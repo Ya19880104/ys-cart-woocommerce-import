@@ -391,6 +391,14 @@
     gap: 3px;
 }
 
+.ys-cwci-report-pager {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
 .ys-cwci-error-line + .ys-cwci-error-line {
     border-top: 1px solid #fed7aa;
     margin-top: 8px;

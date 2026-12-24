@@ -8,7 +8,7 @@ defined('ABSPATH') || exit;
 use YangSheep\YsCartWooImport\Database\MapRepository;
 
 /**
- * 圖片落地（v0.5.0 H1 修正）。
+ * 圖片落地（0.5.0 起）。
  *
  * 問題：原本匯入時把來源 WooCommerce 站的附件 URL 原樣寫進 YS CART 的
  * image_url / gallery_urls。搬家完成、來源站關閉後，所有商品圖即 404——對一個
@@ -64,10 +64,15 @@ final class MediaSideloader
         $local = wp_get_attachment_url($attachmentId);
         $local = is_string($local) && $local !== '' ? $local : $url;
 
-        $mapRepo->upsert($jobId, $fingerprint, self::MEDIA_ENTITY, $key, $attachmentId, 'attachment', [
-            'source_url' => $url,
-            'local_url' => $local,
-        ]);
+        try {
+            $mapRepo->upsert($jobId, $fingerprint, self::MEDIA_ENTITY, $key, $attachmentId, 'attachment', [
+                'source_url' => $url,
+                'local_url' => $local,
+            ]);
+        } catch (\Throwable $e) {
+            // 圖片盡力而為：附件已落地、照樣用本地網址；對應沒記下，下次匯入會再下載一份。
+            unset($e);
+        }
 
         return $local;
     }

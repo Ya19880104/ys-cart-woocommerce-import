@@ -12,6 +12,9 @@ namespace {
         $GLOBALS['locks'][$key] = $value; return true;
     }
     function get_option(string $key): mixed { return $GLOBALS['locks'][$key] ?? false; }
+    // 匯入批次掛 pre_wp_mail（YSCwciMailGuard）；這裡只要掛得上、拆得掉。
+    function add_filter(string $hook, mixed $cb, int $priority = 10, int $args = 1): bool { return true; }
+    function remove_filter(string $hook, mixed $cb, int $priority = 10): bool { return true; }
     function delete_option(string $key): bool { $GLOBALS['deleted_locks'][] = $key; unset($GLOBALS['locks'][$key]); return true; }
     final class SourceCommandDb {
         public string $prefix = 'wp_';
@@ -35,10 +38,14 @@ namespace {
             if (str_contains($sql, 'ys_wc_migration_maps')) { return $this->legacy; }
             throw new \RuntimeException('unexpected finite read');
         }
-        public function update(string $table, array $data, array $where): int {
+        /** Digital file rows refused (insert and update return false); insert_id keeps the last id, as in wpdb. */
+        public bool $failFileWrite = false;
+        public function update(string $table, array $data, array $where): int|false {
+            if ($this->failFileWrite && $table === 'wp_ys_ec_digital_files') { return false; }
             $this->trace[] = ['update'=>$table, 'data'=>$data, 'where'=>$where]; return 1;
         }
-        public function insert(string $table, array $data): int {
+        public function insert(string $table, array $data): int|false {
+            if ($this->failFileWrite && $table === 'wp_ys_ec_digital_files') { return false; }
             $this->trace[] = ['insert'=>$table, 'data'=>$data]; ++$this->insert_id; return 1;
         }
         public function delete(string $table, array $where): int { $this->trace[] = ['delete'=>$table]; return 1; }
@@ -83,7 +90,7 @@ namespace YangSheep\YsCartWooImport\Packages {
         public function streamJsonLines(string $path, string $entry): \Generator {
             for ($i = 0; $i < self::$rows; ++$i) {
                 ++self::$yielded;
-                yield ['source_id'=>'401', 'source_parent_id'=>'400', 'name'=>'Finite Product', 'sku'=>'finite',
+                yield ['source_id'=>'401', 'source_parent_id'=>'400', 'name'=>'Finite Product', 'sku'=>'finite', 'regular_price'=>'100',
                     'slug'=>'finite', 'attributes'=>[['name'=>'Color', 'options'=>['Blue', 'Green']]],
                     'downloads'=>[['source_download_id'=>'book:chapter-1', 'file'=>'https://example.invalid/book.pdf', 'name'=>'Book.pdf']]];
             }
@@ -115,7 +122,8 @@ namespace {
 
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php','Database/Transaction.php','Database/MapRepository.php','Database/ErrorRepository.php',
-        'Database/JobRepository.php','YsCart/ProductMapper.php','YsCart/ProductImporter.php','Jobs/JobRunner.php'] as $file) { require $root.'/src/'.$file; }
+        'Database/JobRepository.php','YsCart/ProductMapper.php','YsCart/YSCwciTemperaturePlan.php','YsCart/YSCwciPlainName.php', 'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciPriceRule.php', 'YsCart/YSCwciFieldGuard.php', 'YsCart/ProductImporter.php',
+        'Jobs/YSCwciMailGuard.php','Jobs/JobRunner.php'] as $file) { require $root.'/src/'.$file; }
     $pass = 0; $fail = 0;
     function check(bool $ok, string $label): void {
         $ok ? ++$GLOBALS['pass'] : ++$GLOBALS['fail']; echo ($ok ? 'PASS ' : 'FAIL ').$label."\n";
@@ -141,7 +149,8 @@ namespace {
     check(($payload['downloads'][0]['metadata']['file_type'] ?? null) === 'url' && !isset($payload['downloads'][0]['metadata']['variant_id']), 'Core owns digital product relation');
     check(($result['success'] ?? null) === 1, 'committed unchanged still counts as success');
     $writes = array_values(array_filter($db->trace, static fn(array $r): bool => isset($r['insert']) || isset($r['update']) || isset($r['delete'])));
-    check(count($writes) === 1 && ($writes[0]['update'] ?? '') === 'wp_ys_wc_migration_jobs', 'Core success needs no trailing Woo map or child write');
+    check(count($writes) === 2 && ($writes[0]['insert'] ?? '') === 'wp_ys_wc_migration_maps' && ($writes[0]['data']['entity'] ?? '') === 'product_fields'
+        && ($writes[1]['update'] ?? '') === 'wp_ys_wc_migration_jobs', 'Core success needs no trailing Woo map or child write: only the record of the written fields (hashes) for the next import');
 
     fresh();
     (new ProductImporter())->importBatch(41, ['file_path'=>'finite','source_fingerprint'=>'source','sideload_images'=>false,'mode'=>'overwrite'], [], ['max_rows'=>1]);
@@ -207,6 +216,18 @@ namespace {
     $fileWrites = array_values(array_filter($db->trace, static fn(array $r): bool => ($r['update'] ?? '') === 'wp_ys_ec_digital_files'));
     check(count(Source::$calls) === $before && ($fileWrites[0]['where']['id'] ?? null) === 444
         && ($fileWrites[0]['data']['variant_id'] ?? null) === 22, 'legacy variant digital writer cannot mutate Core authoritative product download');
+
+    // A refused digital file write: reported, and no map points at the row of an earlier insert or at the refused update.
+    $fileRows = static fn (SourceCommandDb $db, string $kind): array => array_values(array_filter($db->trace, static fn (array $r): bool => ($r['insert'] ?? '') === $kind));
+    foreach ([null, (object)['id' => 7, 'target_id' => 444, 'target_type' => 'ys_digital_file']] as $i => $legacy) {
+        $db = fresh(); $db->legacy = $legacy; $db->failFileWrite = true;
+        $method->invoke(new ProductImporter(), 41, 'source', 77, 22, ['source_id' => '402', 'downloads' => [['source_download_id' => 'book:chapter-2', 'file' => 'https://example.invalid/book2.pdf']]]);
+        $reported = array_column(array_column($fileRows($db, 'wp_ys_wc_migration_errors'), 'data'), 'message');
+        $mapped = array_filter(array_column($fileRows($db, 'wp_ys_wc_migration_maps'), 'data'), static fn (array $d): bool => ($d['entity'] ?? '') === 'digital_file');
+        $mapUpdates = array_filter($db->trace, static fn (array $r): bool => ($r['update'] ?? '') === 'wp_ys_wc_migration_maps');
+        check($reported === ['digital_file_write_failed'] && $mapped === [] && $mapUpdates === [],
+            $i === 0 ? 'a refused digital file insert is reported and the id of an earlier insert is not mapped' : 'a refused digital file update is reported and not mapped again');
+    }
 
     echo "Woo typed source command: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

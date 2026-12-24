@@ -5,8 +5,11 @@ namespace YangSheep\YsCartWooImport\Woo;
 
 defined('ABSPATH') || exit;
 
+use YangSheep\YsCartWooImport\Database\ErrorRepository;
 use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Packages\PackageWriter;
+use YangSheep\YsCartWooImport\YsCart\YSCwciPlainName;
+use YangSheep\YsCartWooImport\Woo\YSCwciSubscriptionProductTerms as Terms;
 
 final class ProductExporter
 {
@@ -27,28 +30,60 @@ final class ProductExporter
         if ($maxTotal > 0) {
             $limit = min($limit, $maxTotal - $alreadyProcessed);
         }
-        $packageId = $options['package_id'] ?? ('job-' . $jobId);
+        // 0.8.0：代號只收建立工作時伺服器產生的 32 hex，不再用流水號後備。
+        $packageId = (string)($options['package_id'] ?? '');
+        $statuses = $options['statuses'] ?? YSCwciProductRefs::STATUSES;
+        // variable-subscription 與 subscription（WooCommerce Subscriptions）也匯出：YS 端匯成訂閱商品，變體＝方案。
+        // 組合商品（bundle）當一般商品匯出，匯入一律寫成草稿（ProductMapper::DRAFT_ONLY_TYPES）。
+        $types = $options['types'] ?? Terms::queryTypes();
+        $writer = new PackageWriter();
+        if ($page === 1 && $alreadyProcessed === 0) {
+            $this->reportUnsupported($jobId, (array)$statuses, (array)$types);
+            // 分類只在第一批寫一次（上層先、子層後），匯入在商品之前先建。
+            foreach (YSCwciCategoryExport::rows() as $category) {
+                $writer->appendJsonLine($packageId, 'product_categories.jsonl', $category);
+            }
+        }
         $products = wc_get_products([
             'limit' => $limit,
             'page' => $page,
             'paginate' => false,
             'orderby' => 'ID',
             'order' => 'ASC',
-            'status' => $options['statuses'] ?? ['publish', 'draft', 'private'],
-            'type' => $options['types'] ?? ['simple', 'variable'],
+            'status' => $statuses,
+            'type' => $types,
         ]);
 
-        $writer = new PackageWriter();
         foreach ($products as $product) {
-            $writer->appendJsonLine($packageId, 'products.jsonl', $this->serializeProduct($product));
-
-            if ($product->is_type('variable')) {
+            $variations = [];
+            if (Terms::expandsVariations($product)) {
                 foreach ($product->get_children() as $variationId) {
                     $variation = wc_get_product($variationId);
                     if ($variation) {
-                        $writer->appendJsonLine($packageId, 'product_variants.jsonl', $this->serializeVariation($variation, $product));
+                        $variations[] = $variation;
                     }
                 }
+            }
+
+            // 母商品的訂閱週期：變體一致時才有（不一致就留給變體層）。
+            $parentTerms = $product->is_type('variable-subscription')
+                ? Terms::common(array_map([Terms::class, 'fromProduct'], $variations))
+                : Terms::fromProduct($product);
+            // meian：舊站美安外掛的商品標記 is_shopcom（沒有是 null），見 YSCwciMeianSource::product()。
+            [$attributes, $axes, $renamed] = YSCwciAttributeExport::product($product);
+            $record = $this->serializeProduct($product, $attributes, $renamed) + ['subscription' => $parentTerms, 'meian' => YSCwciMeianSource::product($product)];
+            $plan = null;
+            if (Terms::addsPlan($product)) {
+                // 單品訂閱：YS 的訂閱商品要有方案列，替它補一列（商品列的屬性換成方案軸）。
+                [$record, $plan] = Terms::withPlan($record);
+            }
+            $writer->appendJsonLine($packageId, 'products.jsonl', $record);
+            if ($plan !== null) {
+                $writer->appendJsonLine($packageId, 'product_variants.jsonl', $plan);
+            }
+
+            foreach ($this->serializeVariations($variations, $product, $axes) as $row) {
+                $writer->appendJsonLine($packageId, 'product_variants.jsonl', $row);
             }
         }
 
@@ -67,23 +102,48 @@ final class ProductExporter
         return ['done' => $done || ($maxTotal > 0 && $alreadyProcessed + $processed >= $maxTotal), 'processed' => $processed];
     }
 
-    private function serializeProduct($product): array
+    /**
+     * 不匯出的類型（分組商品、外部商品、其他外掛的類型等）：每個商品在報告記一列 product_skipped:unsupported_type，
+     * 帶類型標記（沒有標記寫 none）與名稱（去掉 HTML）。狀態照這次匯出的狀態；只在第一批記一次，不算進處理筆數。
+     *
+     * @param list<string> $statuses
+     * @param list<string> $types
+     */
+    private function reportUnsupported(int $jobId, array $statuses, array $types): void
     {
-        $attributes = [];
-        foreach ($product->get_attributes() as $attribute) {
-            $attributes[] = [
-                'name' => $attribute->get_name(),
-                'visible' => $attribute->get_visible(),
-                'variation' => $attribute->get_variation(),
-                'options' => $attribute->is_taxonomy()
-                    ? wc_get_product_terms($product->get_id(), $attribute->get_name(), ['fields' => 'names'])
-                    : $attribute->get_options(),
-            ];
+        if (!function_exists('get_posts')) {
+            return;
         }
+        $ids = get_posts([
+            'post_type' => 'product',
+            'post_status' => $statuses,
+            'fields' => 'ids',
+            'posts_per_page' => -1,
+            'no_found_rows' => true,
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'suppress_filters' => true,
+            'tax_query' => [['taxonomy' => 'product_type', 'field' => 'slug', 'terms' => $types, 'operator' => 'NOT IN']],
+        ]);
+        $errors = new ErrorRepository();
+        foreach (is_array($ids) ? $ids : [] as $id) {
+            $id = (int)$id;
+            $term = YSCwciProductRefs::typeTerm($id);
+            $name = function_exists('get_post_field') ? (string)get_post_field('post_title', $id, 'raw') : '';
+            $errors->record($jobId, 'product', (string)$id, 'product_skipped:unsupported_type',
+                ['type' => $term === '' ? 'none' : $term, 'name' => YSCwciPlainName::clean($name)]);
+        }
+    }
 
-        return [
+    /** $attributes、$renamed 見 YSCwciAttributeExport::product()。 */
+    private function serializeProduct($product, array $attributes, array $renamed): array
+    {
+        [$categoryIds, $primary] = YSCwciCategoryExport::product($product);
+        // 名稱與屬性去掉 HTML（不解實體，匯入端解一次）；說明與簡短說明不動。
+        $kept = [];
+        return YSCwciPlainName::catalogRecord([
             'source_id' => (string)$product->get_id(),
-            'type' => $product->get_type(),
+            'type' => YSCwciProductRefs::sourceType($product),
             'status' => $product->get_status(),
             'name' => $product->get_name(),
             'slug' => $product->get_slug(),
@@ -108,17 +168,59 @@ final class ProductExporter
             'access_type' => method_exists($product, 'is_downloadable') && $product->is_downloadable() ? 'download' : '',
             'downloads' => $this->serializeDownloads($product),
             'attributes' => $attributes,
+            'renamed_options' => $renamed,
             'category_names' => $this->categoryNames($product->get_id()),
-        ];
+            'category_ids' => $categoryIds,
+            'primary_category_id' => $primary,
+            // 標籤這一版不搬，只帶名稱給匯入報告列出（標籤數、名稱、有標籤的商品數）。
+            'tag_names' => $this->tagNames($product->get_id()),
+            'shipping_class' => Terms::shippingClass($product),
+        ], $kept, false);
     }
 
-    private function serializeVariation($variation, $parent): array
+    /**
+     * 一個商品的規格列：「任何」照選項拆開（YSCwciAttributeExport::variations()），規格屬性的鍵寫屬性名稱、值寫選項名稱。
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function serializeVariations(array $variations, $parent, array $axes): array
     {
-        return [
-            'source_id' => (string)$variation->get_id(),
+        $byId = [];
+        $input = [];
+        foreach ($variations as $variation) {
+            $id = (string)$variation->get_id();
+            $byId[$id] = $variation;
+            $manage = method_exists($variation, 'get_manage_stock') ? $variation->get_manage_stock() : false;
+            // 啟用中＝publish（取消「啟用」的是 private），同 ProductMapper::variantActive()：啟用的先拿選項組合。
+            $status = (string)$variation->get_status();
+            $input[] = ['id' => $id, 'attributes' => (array)$variation->get_attributes(), 'shared' => $manage === true || $manage === 'parent',
+                'active' => $status === '' || $status === 'publish'];
+        }
+        $rows = [];
+        foreach (YSCwciAttributeExport::variations($input, $axes) as $split) {
+            $rows[] = $this->serializeVariation($byId[$split['id']], $parent, $split);
+        }
+
+        return $rows;
+    }
+
+    private function serializeVariation($variation, $parent, array $split): array
+    {
+        $kept = [];
+        return YSCwciPlainName::catalogRecord([
+            'source_id' => $split['source_id'],
             'source_parent_id' => (string)$parent->get_id(),
-            'sku' => $variation->get_sku(),
-            'attributes' => $this->restoreVariationAttributeKeys($variation->get_attributes(), $parent),
+            // 規格取消「啟用」在 WooCommerce 是 private（前台看不到、不能買），匯入建成停用（ProductMapper::variantActive()）。
+            'status' => (string)$variation->get_status(),
+            // 拆出來的規格 SKU 留空、原本的放 source_sku：SKU 不能重複，匯入只給接手原規格編號的那一個。
+            'sku' => $split['expanded_from'] !== '' ? '' : $variation->get_sku(),
+            'source_sku' => $split['expanded_from'] !== '' ? $variation->get_sku() : '',
+            'attributes' => $split['attributes'],
+            'attribute_slugs' => $split['attribute_slugs'],
+            'expanded_from' => $split['expanded_from'],
+            'shared_stock' => $split['shared_stock'],
+            'expand_skipped' => $split['expand_skipped'],
+            'expand_reason' => $split['expand_reason'],
             'regular_price' => $variation->get_regular_price(),
             'sale_price' => $variation->get_sale_price(),
             'price' => $variation->get_price(),
@@ -134,7 +236,10 @@ final class ProductExporter
             'download_expiry_days' => method_exists($variation, 'get_download_expiry') ? (int)$variation->get_download_expiry() : -1,
             'access_type' => method_exists($variation, 'is_downloadable') && $variation->is_downloadable() ? 'download' : '',
             'downloads' => $this->serializeDownloads($variation),
-        ];
+            'subscription' => Terms::fromProduct($variation),
+            'shipping_class' => Terms::shippingClass($variation),
+            'parent_shipping_class' => Terms::shippingClass($parent),
+        ], $kept, false);
     }
 
     private function serializeDownloads($product): array
@@ -168,37 +273,6 @@ final class ProductExporter
         return $records;
     }
 
-    /**
-     * 還原 variation attributes 的 key。
-     *
-     * WooCommerce 對 custom（非 taxonomy）attribute，WC_Product_Variation::get_attributes() 回傳的
-     * key 是 sanitize_title(規格名)（中文→percent-encoded，如「商品規格」→ %e5%95%86...）。用 parent
-     * 的原始規格名建 sanitize_title(name) => name 對照還原，避免把編碼 key 寫進 YS CART 的
-     * product_variants.attributes（否則前台規格軸名會顯示成亂碼）。
-     *
-     * 不用 rawurldecode：sanitize_title 對純中文可逆，但對含空格/英數/大寫的名稱不可逆（空格→-、
-     * 轉小寫），會還原錯。taxonomy attribute 的 key（pa_xxx slug）經此對照維持原樣。
-     */
-    private function restoreVariationAttributeKeys(array $attributes, $parent): array
-    {
-        $map = [];
-        foreach ($parent->get_attributes() as $attr) {
-            if (is_object($attr) && method_exists($attr, 'get_name')) {
-                $name = (string)$attr->get_name();
-                if ($name !== '') {
-                    $map[sanitize_title($name)] = $name;
-                }
-            }
-        }
-
-        $restored = [];
-        foreach ($attributes as $key => $value) {
-            $k = (string)$key;
-            $restored[$map[$k] ?? $k] = $value;
-        }
-        return $restored;
-    }
-
     private function imageUrl(int $attachmentId): string
     {
         if ($attachmentId <= 0) {
@@ -212,5 +286,17 @@ final class ProductExporter
     {
         $terms = wp_get_post_terms($productId, 'product_cat', ['fields' => 'names']);
         return is_wp_error($terms) ? [] : (array)$terms;
+    }
+
+    /** 商品標籤的名稱（去掉 HTML、不重複）；讀不到回空陣列。 */
+    private function tagNames(int $productId): array
+    {
+        $terms = wp_get_post_terms($productId, 'product_tag', ['fields' => 'names']);
+        if (is_wp_error($terms) || !is_array($terms)) {
+            return [];
+        }
+        $names = array_map(static fn (mixed $name): string => is_scalar($name) ? trim(strip_tags((string)$name)) : '', $terms);
+
+        return array_values(array_unique(array_filter($names, static fn (string $name): bool => $name !== '')));
     }
 }

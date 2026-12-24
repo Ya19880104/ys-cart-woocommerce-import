@@ -12,7 +12,8 @@ final class DownloadPermissionExporter
         global $wpdb;
 
         $table = $wpdb->prefix . 'woocommerce_downloadable_product_permissions';
-        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table));
+        // 表名照字面比：LIKE 裡的 _ 和 % 是萬用字元，先跳脫，排在前面的別張表才不會被當成這張。
+        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
         if ($exists !== $table) {
             return [];
         }

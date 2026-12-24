@@ -13,6 +13,10 @@ namespace {
     define('YS_ECOMMERCE_TABLE_PREFIX', 'ys_ec_');
     function current_time(string $kind): string { return '2031-01-01 00:00:00'; }
     function wp_json_encode(mixed $value): string { return json_encode($value, JSON_THROW_ON_ERROR); }
+    // Only the temperature assigner filter is answered; every other filter passes its value through.
+    function apply_filters(string $hook, mixed $value, mixed ...$args): mixed {
+        return 'ys_wc_import_temperature_assigner' === $hook && isset($GLOBALS['ys_test_assigner']) ? $GLOBALS['ys_test_assigner'] : $value;
+    }
 
     final class WooRefusalDb {
         public string $prefix = 'wp_';
@@ -24,22 +28,58 @@ namespace {
         public array $maps = [];
         public array $errors = [];
         public array $progress = [];
+        /** COMMIT 回 false（資料庫沒有確認寫入）；交易仍開著，等呼叫端 ROLLBACK。 */
+        public bool $commit_fails = false;
+        /** START TRANSACTION 回 false：交易沒有開起來，之後的寫入會各自直接生效。 */
+        public bool $start_fails = false;
         private array $snapshot = [];
+        /** The connection variable Transaction sets before START TRANSACTION (traced without the token). */
+        public ?string $txVar = null;
+        /** The connection is lost and reconnected right before COMMIT (after the map write): the marker reads back empty from then on. */
+        public bool $reconnect_before_commit = false;
+        /** Where the connection is lost inside the transaction: find (after the SKU lookup), update (after the core update), attributes (right at the attribute insert). */
+        public string $loseAt = '';
+        /** The connection is lost: the server took the transaction back; what comes after takes effect at once (the ROLLBACK cannot take it back). */
+        public function lose(string $at): void {
+            if ($this->loseAt !== $at) { return; }
+            $this->loseAt = '';
+            if ($this->snapshot !== []) { [$this->attributes, $this->maps] = $this->snapshot; }
+            $this->snapshot = [];
+            $this->in_transaction = false;
+            $this->txVar = null;
+        }
 
-        public function query(string $sql): int {
+        public function get_var(string $sql): ?string {
+            if ('SELECT @ys_wc_import_tx' !== $sql) { throw new \RuntimeException('unexpected fixture read'); }
+            $this->trace[] = ['read' => $sql];
+            return $this->reconnect_before_commit && $this->maps !== [] ? null : $this->txVar;
+        }
+
+        public function query(string $sql): int|false {
+            if (preg_match("/^SET @ys_wc_import_tx = '([0-9a-f]{32})'$/", $sql, $mark) === 1) {
+                $this->trace[] = ['query' => 'SET @ys_wc_import_tx'];
+                $this->txVar = $mark[1];
+                return 0;
+            }
             $this->trace[] = ['query' => $sql];
             if ('START TRANSACTION' === $sql) {
                 if ($this->in_transaction) { throw new \RuntimeException('unexpected nested fixture transaction'); }
+                if ($this->start_fails) { return false; }
                 $this->snapshot = [$this->attributes, $this->maps];
                 $this->in_transaction = true;
                 return 0;
             }
             if ('ROLLBACK' === $sql) {
-                [$this->attributes, $this->maps] = $this->snapshot;
+                if ($this->snapshot !== []) { [$this->attributes, $this->maps] = $this->snapshot; }
+                $this->snapshot = [];
                 $this->in_transaction = false;
                 return 0;
             }
-            if ('COMMIT' === $sql) { $this->in_transaction = false; return 0; }
+            if ('COMMIT' === $sql) {
+                if ($this->commit_fails) { return false; }
+                $this->in_transaction = false;
+                return 0;
+            }
             throw new \RuntimeException('unexpected fixture query');
         }
         public function prepare(string $sql, mixed ...$args): string {
@@ -66,7 +106,7 @@ namespace {
         }
         public function insert(string $table, array $data): int {
             $this->trace[] = ['insert' => $table, 'data' => $data];
-            if ('wp_ys_ec_product_attributes' === $table) { $this->attributes[] = $data; }
+            if ('wp_ys_ec_product_attributes' === $table) { $this->lose('attributes'); $this->attributes[] = $data; }
             elseif ('wp_ys_wc_migration_maps' === $table) { $this->maps[] = $data; }
             elseif ('wp_ys_wc_migration_errors' === $table) { $this->errors[] = $data; }
             else { throw new \RuntimeException('unexpected fixture insert'); }
@@ -88,13 +128,17 @@ namespace YangSheep\Ecommerce\Models {
     final class YSProduct {
         public static bool $existing = true;
         public static bool $update_result = false;
+        public static ?\Throwable $throws = null;
         public static array $calls = [];
         public static function find_by_sku(string $sku): ?object {
+            $GLOBALS['wpdb']->lose('find');
             return self::$existing ? (object)['id' => 77] : null;
         }
         public static function find_by_slug(string $slug): ?object { return null; }
         public static function update(int $id, array $data): bool {
             self::$calls[] = ['operation' => 'update', 'id' => $id, 'in_transaction' => $GLOBALS['wpdb']->in_transaction];
+            if (self::$throws !== null) { throw self::$throws; }
+            $GLOBALS['wpdb']->lose('update');
             return self::$update_result;
         }
         public static function create(array $data): int|false {
@@ -107,17 +151,22 @@ namespace YangSheep\Ecommerce\Models {
 namespace YangSheep\YsCartWooImport\Packages {
     final class PackageReader {
         public static int $productRows = 1;
+        public static array $variantRows = [];
+        public static string $shippingClass = '';
         public function streamJsonLines(string $path, string $entry): \Generator {
-            if ('memory-only' === $path && 'product_variants.jsonl' === $entry) { return; }
+            if ('memory-only' === $path && 'product_variants.jsonl' === $entry) {
+                foreach (self::$variantRows as $row) { yield $row; }
+                return;
+            }
             if ('memory-only' !== $path || 'products.jsonl' !== $entry) {
                 throw new \RuntimeException('unexpected fixture package request');
             }
             for ($index = 0; $index < self::$productRows; ++$index) { yield [
                 'source_id' => 'woo-fixture-77', 'name' => 'Requested new title',
-                'sku' => 'FIXTURE-SKU-77', 'slug' => 'fixture-77', 'status' => 'publish',
+                'sku' => 'FIXTURE-SKU-77', 'slug' => 'fixture-77', 'status' => 'publish', 'regular_price' => '100',
                 'attributes' => [['name' => 'Imported', 'options' => ['New']]],
                 'downloads' => [],
-            ]; }
+            ] + ('' !== self::$shippingClass ? ['shipping_class' => self::$shippingClass] : []); }
         }
     }
 }
@@ -129,7 +178,7 @@ namespace {
     $root = realpath($argv[1] ?? dirname(__DIR__, 2));
     if (false === $root) { throw new \RuntimeException('importer checkout missing'); }
     $files = ['Database/TableMaker.php', 'Database/Transaction.php', 'Database/MapRepository.php',
-        'Database/ErrorRepository.php', 'Database/JobRepository.php', 'YsCart/ProductMapper.php', 'YsCart/ProductImporter.php'];
+        'Database/ErrorRepository.php', 'Database/JobRepository.php', 'YsCart/ProductMapper.php', 'YsCart/YSCwciTemperaturePlan.php', 'YsCart/YSCwciPlainName.php', 'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciPriceRule.php', 'YsCart/YSCwciFieldGuard.php', 'YsCart/ProductImporter.php'];
     $source_hashes = [];
     foreach ($files as $file) {
         $path = $root . '/src/' . $file;
@@ -167,6 +216,9 @@ namespace {
             'Core refusal must roll back and record one failed product' =>
                 !in_array('COMMIT', $queries, true) && in_array('ROLLBACK', $queries, true)
                 && 1 === count($db->errors) && 1 === ($db->progress['error_count'] ?? null),
+            'Core refusal report line keeps a reason code only, not the product record' =>
+                ['update' => 'product_update_failed', 'create' => 'product_write_failed'][$operation] === ($db->errors[0]['message'] ?? null)
+                && '[]' === ($db->errors[0]['context_json'] ?? null),
         ];
         foreach ($checks as $label => $ok) {
             if ($ok) { ++$pass; } else { ++$fail; }
@@ -187,13 +239,193 @@ namespace {
     $accepted_ok = 1 === ($accepted['success'] ?? null) && 1 === ($db->progress['success_count'] ?? null)
         && 0 === ($db->progress['error_count'] ?? null) && [] === $db->errors
         && 1 === count($db->attributes) && 'Imported' === ($db->attributes[0]['attribute_name'] ?? null)
-        && 1 === count($db->maps) && 77 === ($db->maps[0]['target_id'] ?? null)
+        && 1 === count(array_filter($db->maps, static fn(array $m): bool => 'product' === ($m['entity'] ?? null))) && 77 === ($db->maps[0]['target_id'] ?? null)
         && 1 === count(array_filter($queries, static fn(string $sql): bool => 'COMMIT' === $sql))
         && !in_array('ROLLBACK', $queries, true);
     if ($accepted_ok) { ++$pass; } else { ++$fail; }
     echo ($accepted_ok ? 'PASS ' : 'FAIL ') . "accepted update still commits attributes/map and reports success\n";
     $cases['accepted_update'] = ['result' => $accepted, 'pass' => $accepted_ok,
         'attributes_after' => $db->attributes, 'maps_after' => $db->maps, 'progress' => $db->progress, 'trace' => $db->trace];
+
+    // COMMIT returns false: the database did not confirm the write. The row is rolled back, counted as failed and
+    // reported as transaction_commit_failed, never as imported.
+    $db = new WooRefusalDb();
+    $GLOBALS['wpdb'] = $db;
+    $db->commit_fails = true;
+    YSProduct::$existing = true;
+    YSProduct::$update_result = true;
+    YSProduct::$calls = [];
+    $before = $db->attributes;
+    $unconfirmed = (new ProductImporter())->importBatch(41,
+        ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+        ['stage' => 'products'], ['max_rows' => 1]);
+    $queries = array_column($db->trace, 'query');
+    $commitAt = array_search('COMMIT', $queries, true);
+    $rollbackAt = array_search('ROLLBACK', $queries, true);
+    $checks = [
+        'a failed COMMIT is not counted as imported' =>
+            0 === ($unconfirmed['success'] ?? null) && 0 === ($db->progress['success_count'] ?? null)
+            && 1 === ($db->progress['error_count'] ?? null),
+        'a failed COMMIT is followed by ROLLBACK, so the row is treated as not written' =>
+            false !== $commitAt && false !== $rollbackAt && $rollbackAt > $commitAt && false === $db->in_transaction
+            && $before === $db->attributes && [] === $db->maps,
+        'a failed COMMIT is reported as transaction_commit_failed with no record values' =>
+            1 === count($db->errors) && 'transaction_commit_failed' === ($db->errors[0]['message'] ?? null)
+            && '[]' === ($db->errors[0]['context_json'] ?? null) && 'woo-fixture-77' === ($db->errors[0]['source_id'] ?? null),
+    ];
+    foreach ($checks as $label => $ok) {
+        $ok ? ++$pass : ++$fail;
+        echo ($ok ? 'PASS ' : 'FAIL ') . "commit failed: {$label}\n";
+    }
+    $cases['commit_failed'] = ['checks' => $checks, 'result' => $unconfirmed, 'progress' => $db->progress, 'trace' => $db->trace];
+
+    // The connection is lost and reconnected before COMMIT (the marker reads back empty): COMMIT is not sent, the row is
+    // rolled back, not counted and reported as transaction_connection_changed.
+    $db = new WooRefusalDb();
+    $GLOBALS['wpdb'] = $db;
+    $db->reconnect_before_commit = true;
+    YSProduct::$existing = true;
+    YSProduct::$update_result = true;
+    YSProduct::$calls = [];
+    $reconnected = (new ProductImporter())->importBatch(41,
+        ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+        ['stage' => 'products'], ['max_rows' => 1]);
+    $queries = array_column($db->trace, 'query');
+    $mapWrites = array_filter($db->trace, static fn (array $t): bool => ($t['insert'] ?? null) === 'wp_ys_wc_migration_maps');
+    $checks = [
+        'is lost only after the map write (the checks before each write still see the marker)' => count($mapWrites) === 1,
+        'is not counted as imported and sends no COMMIT' =>
+            0 === ($reconnected['success'] ?? null) && 1 === ($db->progress['error_count'] ?? null)
+            && !in_array('COMMIT', $queries, true) && in_array('ROLLBACK', $queries, true) && [] === $db->maps,
+        'is reported as transaction_connection_changed with no record values' =>
+            1 === count($db->errors) && 'transaction_connection_changed' === ($db->errors[0]['message'] ?? null)
+            && '[]' === ($db->errors[0]['context_json'] ?? null),
+    ];
+    foreach ($checks as $label => $ok) {
+        $ok ? ++$pass : ++$fail;
+        echo ($ok ? 'PASS ' : 'FAIL ') . "reconnect before commit: {$label}\n";
+    }
+
+    // Older core (no catalog coordinator): the connection is lost inside the transaction. After that every statement takes
+    // effect at once and the ROLLBACK cannot take it back, so the marker is checked before each write step.
+    foreach (['find' => 'before the core update', 'update' => 'after the core update', 'attributes' => 'at the attribute write'] as $at => $where) {
+        $db = new WooRefusalDb();
+        $GLOBALS['wpdb'] = $db;
+        $db->loseAt = $at;
+        YSProduct::$existing = true;
+        YSProduct::$update_result = true;
+        YSProduct::$calls = [];
+        $before = $db->attributes;
+        $lostResult = (new ProductImporter())->importBatch(41,
+            ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+            ['stage' => 'products'], ['max_rows' => 1]);
+        $written = match ($at) {
+            'find' => [] === YSProduct::$calls && $before === $db->attributes,
+            'update' => 1 === count(YSProduct::$calls) && $before === $db->attributes,
+            // the delete is taken back with the transaction; the attribute row sent right at the loss stays (the instant window)
+            default => 2 === count($db->attributes) && 'Imported' === ($db->attributes[1]['attribute_name'] ?? null),
+        };
+        $ok = $written && [] === $db->maps && 0 === ($lostResult['success'] ?? null) && 1 === count($db->errors)
+            && 'transaction_connection_changed' === ($db->errors[0]['message'] ?? null);
+        $ok ? ++$pass : ++$fail;
+        echo ($ok ? 'PASS ' : 'FAIL ') . "older core, lost {$where}: nothing more is written on the new connection and no map row is written\n";
+    }
+
+    // START TRANSACTION returns false: nothing is written outside a transaction; the row is reported and not counted.
+    $db = new WooRefusalDb();
+    $GLOBALS['wpdb'] = $db;
+    $db->start_fails = true;
+    YSProduct::$existing = true;
+    YSProduct::$update_result = true;
+    YSProduct::$calls = [];
+    $before = $db->attributes;
+    $unstarted = (new ProductImporter())->importBatch(41,
+        ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+        ['stage' => 'products'], ['max_rows' => 1]);
+    $checks = [
+        'a transaction that cannot start is not counted as imported' =>
+            0 === ($unstarted['success'] ?? null) && 0 === ($db->progress['success_count'] ?? null)
+            && 1 === ($db->progress['error_count'] ?? null),
+        'a transaction that cannot start writes nothing' =>
+            ['SET @ys_wc_import_tx', 'START TRANSACTION'] === array_column($db->trace, 'query') && [] === YSProduct::$calls
+            && $before === $db->attributes && [] === $db->maps,
+        'a transaction that cannot start is reported as transaction_start_failed with no record values' =>
+            1 === count($db->errors) && 'transaction_start_failed' === ($db->errors[0]['message'] ?? null)
+            && '[]' === ($db->errors[0]['context_json'] ?? null) && 'woo-fixture-77' === ($db->errors[0]['source_id'] ?? null),
+    ];
+    foreach ($checks as $label => $ok) {
+        $ok ? ++$pass : ++$fail;
+        echo ($ok ? 'PASS ' : 'FAIL ') . "start failed: {$label}\n";
+    }
+    $cases['start_failed'] = ['checks' => $checks, 'result' => $unstarted, 'progress' => $db->progress, 'trace' => $db->trace];
+
+    // With a temperature map and a registered assigner: the layer is assigned only after a confirmed COMMIT.
+    // A failed COMMIT or a transaction that cannot start never reaches the assigner and writes no temperature line.
+    \YangSheep\YsCartWooImport\Packages\PackageReader::$shippingClass = 'cold-chain';
+    $GLOBALS['ys_test_assigner'] = static function (int $productId, string $layer, array $context): bool {
+        $GLOBALS['ys_test_assigner_calls'][] = [$productId, $layer, $GLOBALS['wpdb']->in_transaction];
+        return true;
+    };
+    foreach (['committed' => [false, false], 'commit_failed' => [true, false], 'start_failed' => [false, true]] as $name => [$commitFails, $startFails]) {
+        $db = new WooRefusalDb();
+        $GLOBALS['wpdb'] = $db;
+        $db->commit_fails = $commitFails;
+        $db->start_fails = $startFails;
+        YSProduct::$existing = true;
+        YSProduct::$update_result = true;
+        YSProduct::$calls = [];
+        $GLOBALS['ys_test_assigner_calls'] = [];
+        $result = (new ProductImporter())->importBatch(41,
+            ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update',
+                'temperature_layer_map' => ['cold-chain' => 'mtl_cold']],
+            ['stage' => 'products'], ['max_rows' => 1]);
+        $temperatureLines = array_values(array_filter($db->errors, static fn(array $row): bool =>
+            str_starts_with((string)($row['message'] ?? ''), 'temperature_')));
+        $ok = 'committed' === $name
+            ? 1 === ($result['success'] ?? null) && [[77, 'mtl_cold', false]] === $GLOBALS['ys_test_assigner_calls']
+                && 1 === count($temperatureLines) && 'temperature_assigned:mtl_cold' === ($temperatureLines[0]['message'] ?? null)
+            : 0 === ($result['success'] ?? null) && [] === $GLOBALS['ys_test_assigner_calls'] && [] === $temperatureLines
+                && 1 === count($db->errors);
+        $label = 'committed' === $name
+            ? 'control: a confirmed COMMIT hands the layer to the assigner once, outside the transaction'
+            : "{$name}: the temperature layer is not assigned and no temperature line is written";
+        $ok ? ++$pass : ++$fail;
+        echo ($ok ? 'PASS ' : 'FAIL ') . "temperature: {$label}\n";
+        $cases['temperature_' . $name] = ['pass' => $ok, 'result' => $result, 'assigner_calls' => $GLOBALS['ys_test_assigner_calls'],
+            'errors' => $db->errors, 'trace' => $db->trace];
+    }
+    \YangSheep\YsCartWooImport\Packages\PackageReader::$shippingClass = '';
+    $GLOBALS['ys_test_assigner'] = null;
+
+    // A message from the database or another plugin is not copied: the line keeps a fixed code.
+    $db = new WooRefusalDb();
+    $GLOBALS['wpdb'] = $db;
+    YSProduct::$throws = new \RuntimeException("SQLSTATE[23000] secret-detail 'Requested new title'");
+    (new ProductImporter())->importBatch(41,
+        ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+        ['stage' => 'products'], ['max_rows' => 1]);
+    YSProduct::$throws = null;
+    $thrown = $db->errors;
+    $ok = 1 === count($thrown) && 'product_import_failed' === ($thrown[0]['message'] ?? null) && '[]' === ($thrown[0]['context_json'] ?? null)
+        && 'woo-fixture-77' === ($thrown[0]['source_id'] ?? null) && !str_contains((string)json_encode($thrown), 'secret-detail');
+    $ok ? ++$pass : ++$fail;
+    echo ($ok ? 'PASS ' : 'FAIL ') . "a thrown message becomes product_import_failed without its text\n";
+
+    // A variation whose parent was never imported names the field, not the variation record.
+    $db = new WooRefusalDb();
+    $GLOBALS['wpdb'] = $db;
+    \YangSheep\YsCartWooImport\Packages\PackageReader::$variantRows = [['source_id' => 'woo-var-78', 'source_parent_id' => 'woo-missing-1',
+        'sku' => 'VARIANT-SECRET-SKU', 'attributes' => ['Size' => 'L'], 'price' => '99']];
+    (new ProductImporter())->importBatch(41,
+        ['file_path' => 'memory-only', 'source_fingerprint' => 'fixture', 'sideload_images' => false, 'mode' => 'update'],
+        ['stage' => 'variants'], ['max_rows' => 5]);
+    \YangSheep\YsCartWooImport\Packages\PackageReader::$variantRows = [];
+    $variant = $db->errors;
+    $ok = 1 === count($variant) && 'variant' === ($variant[0]['entity'] ?? null) && 'woo-var-78' === ($variant[0]['source_id'] ?? null)
+        && 'parent_product_missing' === ($variant[0]['message'] ?? null) && '{"fields":["source_parent_id"]}' === ($variant[0]['context_json'] ?? null)
+        && !str_contains((string)json_encode($variant), 'VARIANT-SECRET-SKU');
+    $ok ? ++$pass : ++$fail;
+    echo ($ok ? 'PASS ' : 'FAIL ') . "a variation without its parent names source_parent_id only\n";
 
     foreach (['refused' => false, 'accepted' => true, 'skip' => true] as $kind => $accept) {
         $db = new WooRefusalDb();
@@ -219,7 +451,7 @@ namespace {
                 'variants' === ($cursor['stage'] ?? null) && 0 === ($cursor['offset'] ?? null)
                 && 1 === ($result['processed'] ?? null) && (int)$accept === ($result['success'] ?? null),
             'last-batch outcome remains a truthful success or error' =>
-                ($accept ? 0 : 1) === count($db->errors) && ($accept ? 1 : 0) === count($db->maps),
+                ($accept ? 0 : 1) === count($db->errors) && ($accept ? 1 : 0) === count(array_filter($db->maps, static fn(array $m): bool => 'product' === ($m['entity'] ?? null))),
         ];
         foreach ($checks as $label => $ok) {
             $ok ? ++$pass : ++$fail;
