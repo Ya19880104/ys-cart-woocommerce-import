@@ -178,6 +178,10 @@ final class OrderExporter
             // 超商取貨門市（代號、名稱、地址），讀不到是 null；生日（第一個有值的 key 與原值），沒有是 null。
             'pickup_store' => YSCwciSourceFields::pickupStore($meta, $this->storeSources),
             'birthday' => YSCwciSourceFields::birthday($meta, $this->birthdayKeys),
+            // 0.9.1：希望配達時段的三個欄位（照實帶，代碼在匯入端換），都沒有是 null。
+            'delivery_time' => YSCwciSourceFields::deliveryTime($meta),
+            // 0.9.1：是不是 Woo 訂閱的續約單（有 _subscription_renewal）。新站只記成匯入自己的記號，不當成新站的續約單。
+            'subscription_renewal' => YSCwciSourceFields::isRenewal($meta),
             // 物流單號（沒有是空字串）、物流商（tcat＝黑貓；不知道是空字串）、兩個欄位不同時的另一個號碼，與電子發票
             // （Giveme；沒有是 null），新站只記成已發生的事，不會重新開立或建物流單。
             'tracking_number' => $tracking['tracking_number'],

@@ -79,6 +79,15 @@ final class OrderImporter
     /** 加明細時在交易裡暫用的狀態。 */
     private const ITEMS_OPEN_STATUS = 'processing';
 
+    /** 對不到新站商品的品項掛在這件占位商品上（草稿、不賣）。 */
+    private const PLACEHOLDER_SKU = 'YS-WC-IMPORTED-ITEM';
+
+    /** 品項圖片欄位（order_items.image_url，VARCHAR(500)）放得下的字數。 */
+    private const IMAGE_URL_MAX = 500;
+
+    /** @var array<string, array{url: string, code: string}> 這一批查過的商品圖（商品編號:規格編號）。 */
+    private array $productImages = [];
+
     /** 歷史未付單匯成已取消（工作選項 cancel_unpaid_history，見 OrderMapper::mapOrder）。 */
     private bool $cancelUnpaidHistory = false;
 
@@ -219,12 +228,23 @@ final class OrderImporter
                 $this->backfillMissingItems($jobId, $fingerprint, $existingSourceOrderId, $record);
                 $this->backfillOrderFacts($jobId, $existingSourceOrderId, $record);
             }
+            $this->syncRenewalMark($jobId, $existingSourceOrderId, $record);
             $this->noteBirthday($existingSourceOrderId, $record);
+            // 希望配達時段：上次匯入寫的代碼記在對應表（下面整列重寫時一起帶著）；對應表讀不到時只補新站沒有的。
+            try {
+                $deliveryLast = YSCwciDeliveryTime::remembered(self::mapExtra($mapRepo->find($fingerprint, 'order', $sourceId)));
+                $deliveryBlind = false;
+            } catch (Throwable $e) {
+                unset($e);
+                [$deliveryLast, $deliveryBlind] = [null, true];
+            }
+            $delivery = $this->deliveryTime($existingSourceOrderId, $record, $deliveryLast, 'overwrite' !== $mode || $deliveryBlind);
+            $this->noteDeliveryTime($delivery['result']);
             try {
                 $mapRepo->upsert($jobId, $fingerprint, 'order', $sourceId, $existingSourceOrderId, 'ys_order', [
                     'source_order_number' => (string)($record['number'] ?? ''),
                     'source_table' => 'ys_ec_order_sources',
-                ]);
+                ] + ($delivery['remember'] !== null ? [YSCwciDeliveryTime::EXTRA_KEY => $delivery['remember']] : []));
             } catch (Throwable $e) {
                 // 訂單來源列已對得回這張單（下次照樣用它找），對應表沒補上只記一行，這一筆照常。
                 unset($e);
@@ -248,7 +268,17 @@ final class OrderImporter
                 $this->backfillMissingItems($jobId, $fingerprint, (int)$existingMap->target_id, $record);
                 $this->backfillOrderFacts($jobId, (int)$existingMap->target_id, $record);
             }
+            $this->syncRenewalMark($jobId, (int)$existingMap->target_id, $record);
             $this->noteBirthday((int)$existingMap->target_id, $record);
+            // 希望配達時段：對應表只改 extra 裡的這一項（其他照舊）。
+            $mapExtra = self::mapExtra($existingMap);
+            $deliveryLast = YSCwciDeliveryTime::remembered($mapExtra);
+            $delivery = $this->deliveryTime((int)$existingMap->target_id, $record, $deliveryLast, 'overwrite' !== $mode);
+            $this->noteDeliveryTime($delivery['result']);
+            if ($delivery['remember'] !== $deliveryLast
+                && !$mapRepo->updateExtra((int)($existingMap->id ?? 0), array_merge($mapExtra, [YSCwciDeliveryTime::EXTRA_KEY => $delivery['remember']]))) {
+                $this->reportLines($jobId, $sourceId, [['code' => 'order_map_write_failed', 'context' => ['ys_order_id' => (int)$existingMap->target_id]]]);
+            }
             // legacy map backfill 不驗證 target_id 仍對應有效 YS order。
             // 若該 YS order 已被人工刪除 / 屬於不同 fingerprint，upsertWooOrder 會碰到
             // uk_order_platform unique constraint、$wpdb->query 回 false → 不中斷這一筆，報告記 order_source_write_failed。
@@ -276,8 +306,9 @@ final class OrderImporter
         $lineStatuses = [];
         $invoiceCode = 'missing';
         $newOrderId = 0;
+        $delivery = ['result' => null, 'remember' => null];
         try {
-            $createdId = Transaction::run(function () use ($jobId, $fingerprint, $record, $sourceId, $customer, $placeholderProductId, $orderClass, $mapRepo, $orderSources, $statusMap, $store, $refunds, $facts, &$createdDetail, &$lineStatuses, &$invoiceCode, &$newOrderId): int {
+            $createdId = Transaction::run(function () use ($jobId, $fingerprint, $record, $sourceId, $customer, $placeholderProductId, $orderClass, $mapRepo, $orderSources, $statusMap, $store, $refunds, $facts, &$createdDetail, &$lineStatuses, &$invoiceCode, &$newOrderId, &$delivery): int {
                 $orderData = OrderMapper::mapOrder($record, $customer['customer_id'], $customer['user_id'], $statusMap, $this->cancelUnpaidHistory);
                 $orderData += $store['columns'];
                 $orderData += $facts['columns']; // 物流單號、發票買受人與載具：套件有合格的值才帶。
@@ -304,11 +335,13 @@ final class OrderImporter
                 // 用最後的狀態建單（建單事件帶的資料和以前相同），明細照舊站帶：狀態是核心不讓加明細的那幾種時，見 withItemsOpen()。
                 $lineStatuses = $this->withItemsOpen($orderClass, $orderId, fn (): array => $this->addItems($orderClass, $orderId, $record, $fingerprint, $placeholderProductId));
                 $invoiceCode = $this->writeInvoice($orderId, $record, false);
+                // 希望配達時段：黑貓外掛不開也不結束交易，寫在這個交易裡（整筆回復時一起回復）。
+                $delivery = $this->deliveryTime($orderId, $record, null, false, true);
 
                 Transaction::assertSameConnection(); // 對應表寫在接回之後的連線上，會指向一張被收回的訂單。
                 $mapRepo->upsert($jobId, $fingerprint, 'order', $sourceId, $orderId, 'ys_order', [
                     'source_order_number' => (string)($record['number'] ?? ''),
-                ]);
+                ] + ($delivery['remember'] !== null ? [YSCwciDeliveryTime::EXTRA_KEY => $delivery['remember']] : []));
                 if (!$orderSources->upsertWooOrder($orderId, $fingerprint, $record)) {
                     throw new \RuntimeException('order_source_write_failed');
                 }
@@ -334,19 +367,94 @@ final class OrderImporter
         $this->noteBirthday($createdId, $record);
         $this->noteSourceBirthday($record, true); // 新建的單：來源列在同一個交易裡寫好了
         $this->noteTaiwan($record);
+        $this->noteDeliveryTime($delivery['result']);
+        // 舊站續約單的記號：新建的單在 OrderMapper::mapOrder() 就寫進 payment_detail 了（同一個交易）。
+        if (($record['subscription_renewal'] ?? null) === true) {
+            $this->fields?->add('renewal_mark', 'imported');
+        }
 
         return $createdId;
     }
 
-    /** 台灣地址轉換的結果記進欄位摘要（帳單、收件各一個欄位）；沒轉的列出舊站訂單編號（不寫地址內容）。 */
+    /**
+     * 已匯入過的訂單（兩種模式都做）：照舊站加上或拿掉續約單記號（OrderMapper::RENEWAL_KEY，只動這一個鍵）。
+     * 套件沒帶這一欄（較早版本匯出的）不動、不計；不是續約單、也沒有記號的不計。
+     */
+    private function syncRenewalMark(int $jobId, int $orderId, array $record): void
+    {
+        if (!OrderMapper::carriesRenewal($record) || $orderId <= 0) {
+            return;
+        }
+        $renewal = ($record['subscription_renewal'] ?? null) === true;
+        try {
+            $result = Transaction::run(function () use ($orderId, $renewal): ?string {
+                $current = $this->lockedOrder($orderId);
+                $detail = Policy::decode($current->payment_detail ?? null);
+                // 已經是舊站說的樣子：續約單已有記號（unchanged），或不是續約單也沒有這個鍵（不計）。
+                if ($renewal ? ($detail[OrderMapper::RENEWAL_KEY] ?? null) === true : !array_key_exists(OrderMapper::RENEWAL_KEY, $detail)) {
+                    return $renewal ? 'unchanged' : null;
+                }
+                if (!(self::YS_ORDER)::update($orderId, ['payment_detail' => OrderMapper::withRenewalMark($detail, $renewal)])) {
+                    throw new \RuntimeException('renewal_mark_failed');
+                }
+
+                return $renewal ? 'imported' : 'mark_removed';
+            });
+        } catch (Throwable $e) {
+            unset($e);
+            $result = 'write_failed';
+            $this->reportLines($jobId, (string)($record['source_id'] ?? ''), [['code' => 'renewal_mark_failed', 'context' => ['ys_order_id' => $orderId]]]);
+        }
+        if ($result !== null) {
+            $this->fields?->add('renewal_mark', $result);
+        }
+    }
+
+    /**
+     * 希望配達時段：套件有帶時照 YSCwciDeliveryTime::apply() 寫進黑貓外掛。$last：對應表記的上次匯入寫的代碼；
+     * $fillOnly：只補新站沒有的（「忽略已匯入」）。「覆蓋已匯入」時新站沒動過、舊站後來改了的跟著舊站，新站改過的不動。
+     * $fresh：這次匯入剛建的單（直接寫這張單自己的）。回傳結果（套件沒帶這一欄時是 null，不計）與之後要記在對應表的代碼（沒帶時照原本的）。
+     *
+     * @return array{result: ?string, remember: ?string}
+     */
+    private function deliveryTime(int $orderId, array $record, ?string $last, bool $fillOnly, bool $fresh = false): array
+    {
+        if (!YSCwciDeliveryTime::carried($record)) {
+            return ['result' => null, 'remember' => $last];
+        }
+
+        return YSCwciDeliveryTime::apply('order', $orderId, YSCwciDeliveryTime::code($record[YSCwciDeliveryTime::RECORD_KEY]), $last, $fillOnly, $fresh);
+    }
+
+    /** 希望配達時段的結果記進欄位摘要（套件沒帶這一欄的不計）。 */
+    private function noteDeliveryTime(?string $result): void
+    {
+        if ($result !== null) {
+            $this->fields?->add('delivery_time', $result);
+        }
+    }
+
+    /** 對應表一列的 extra（沒有這一列或讀不懂是空陣列）。 */
+    private static function mapExtra(?object $map): array
+    {
+        $extra = $map !== null ? json_decode((string)($map->extra_json ?? ''), true) : null;
+
+        return is_array($extra) ? $extra : [];
+    }
+
+    /** 台灣地址轉換的結果記進欄位摘要（帳單、收件各一個欄位）；沒轉的、鄉鎮市區讀不到的列出舊站訂單編號（不寫地址內容）。 */
     private function noteTaiwan(array $record): void
     {
         $number = '#' . (string)($record['number'] ?? $record['source_id'] ?? '');
         foreach (['billing', 'shipping'] as $prefix) {
-            $code = OrderMapper::addressCode(is_array($record[$prefix] ?? null) ? $record[$prefix] : [])['code'];
+            $result = OrderMapper::addressCode(is_array($record[$prefix] ?? null) ? $record[$prefix] : []);
+            $code = $result['code'];
             $this->fields?->add('tw_' . $prefix . '_address', $code);
             if (in_array($code, ['left_as_is', 'address_not_split'], true)) {
                 $this->fields?->listId('tw_not_converted_order', $number);
+            }
+            if ($result['reason'] === 'district_missing') {
+                $this->fields?->listId('tw_district_missing_order', $number);
             }
         }
     }
@@ -396,10 +504,12 @@ final class OrderImporter
 
     /**
      * 依套件加品項；每個品項先問站台要不要帶選項快照（YSCwciLineOptions，filter ys_wc_import_line_options）。
+     * 品項圖片見 itemImage()；$keepImages：重建前這張單各品項已有的圖（舊站品項編號 → 網址），照舊留著。
      *
-     * @return list<array{source_item_id: string, status: string}>
+     * @param array<string, string> $keepImages
+     * @return list<array{source_item_id: string, status: string, image: string}>
      */
-    private function addItems(string $orderClass, int $orderId, array $record, string $fingerprint, int $placeholderProductId): array
+    private function addItems(string $orderClass, int $orderId, array $record, string $fingerprint, int $placeholderProductId, array $keepImages = []): array
     {
         $statuses = [];
         $position = 0;
@@ -421,14 +531,15 @@ final class OrderImporter
                 'name' => (string)($item['name'] ?? ''),
                 'meta' => is_array($item['meta'] ?? null) ? $item['meta'] : [],
             ]);
+            $image = $this->itemImage($target, (string)($item['source_item_id'] ?? ''), $keepImages);
             // 每一項寫之前核對連線：重加明細途中斷掉又接回時，舊明細被資料庫收回，接回之後加的會各自生效、變成重複的明細。
             Transaction::assertSameConnection();
             // 核心回新明細的 id，沒寫進去回 false：丟出來，整筆訂單在交易裡回復，報告寫第幾項。
-            $itemId = $orderClass::add_item($orderId, OrderMapper::mapItem($item, $target['product_id'], $target['variant_id'], $lineOptions['options']));
+            $itemId = $orderClass::add_item($orderId, OrderMapper::mapItem($item, $target['product_id'], $target['variant_id'], $lineOptions['options'], $image['url']));
             if (!is_int($itemId) || $itemId <= 0) {
                 throw new YSCwciOrderItemFailed((string)($item['source_item_id'] ?? ''), $position);
             }
-            $statuses[] = ['source_item_id' => (string)($item['source_item_id'] ?? ''), 'status' => $lineOptions['status']];
+            $statuses[] = ['source_item_id' => (string)($item['source_item_id'] ?? ''), 'status' => $lineOptions['status'], 'image' => $image['code']];
         }
 
         return $statuses;
@@ -455,11 +566,14 @@ final class OrderImporter
         }
     }
 
-    /** @param list<array{source_item_id: string, status: string}> $statuses */
+    /** @param list<array{source_item_id: string, status: string, image?: string}> $statuses */
     private function noteLines(int $jobId, string $sourceId, array $statuses): void
     {
         foreach ($statuses as $line) {
             $this->fields?->add('line_options', $line['status']);
+            if (isset($line['image'])) {
+                $this->fields?->add('item_image', $line['image']);
+            }
             if (!in_array($line['status'], ['imported', 'missing'], true)) {
                 (new ErrorRepository())->record($jobId, 'order', $sourceId, 'line_options_rejected', [
                     'source_item_id' => preg_match('/^[0-9]{1,20}\z/', $line['source_item_id']) === 1 ? $line['source_item_id'] : '',
@@ -734,12 +848,14 @@ final class OrderImporter
                 // YSOrder::add_item 是純 INSERT、不回算表頭，故下方重建品項不會改動已寫入的金額。
                 // ⚠ 切勿改成「依重建後的品項重算 total」：會丟失運費 / 折扣 / 稅，且與 importOrder
                 //   建立路徑（同樣信任 mapOrder 金額）產生不一致。
+                // 已經有圖的品項重建後照舊（依舊站品項編號對回去），讀不到就整筆不改。
+                $keepImages = $this->existingImages($orderId);
                 Transaction::assertSameConnection(); // 連線換過時舊明細不刪（刪了收不回來）。
                 if ($wpdb->delete(self::itemsTable(), ['order_id' => $orderId]) === false) {
                     throw new \RuntimeException('order_items_clear_failed');
                 }
 
-                $lineStatuses = $this->withItemsOpen($orderClass, $orderId, fn (): array => $this->addItems($orderClass, $orderId, $record, $fingerprint, $placeholderProductId));
+                $lineStatuses = $this->withItemsOpen($orderClass, $orderId, fn (): array => $this->addItems($orderClass, $orderId, $record, $fingerprint, $placeholderProductId, $keepImages));
                 // 之前匯入的發票紀錄，舊站之後作廢的跟著改成已作廢。
                 $invoiceCode = $this->writeInvoice($orderId, $record, true);
             });
@@ -999,13 +1115,172 @@ final class OrderImporter
             }
         }
 
-        return ['product_id' => $productId, 'variant_id' => $variantId];
+        return ['product_id' => $productId, 'variant_id' => $variantId, 'found' => $productFound];
+    }
+
+    /**
+     * 品項的圖：重建前已經有圖的照舊（$keep，依舊站品項編號）；對不到新站商品的（占位商品）留空，不猜；
+     * 其他照 productImage()。
+     *
+     * @param array{product_id: int, variant_id: ?int, found: bool} $target
+     * @param array<string, string> $keep
+     * @return array{url: string, code: string}
+     */
+    private function itemImage(array $target, string $sourceItemId, array $keep): array
+    {
+        if ($sourceItemId !== '' && isset($keep[$sourceItemId])) {
+            return ['url' => $keep[$sourceItemId], 'code' => 'kept_existing'];
+        }
+        if (!$target['found']) {
+            return ['url' => '', 'code' => 'product_unmatched'];
+        }
+
+        return $this->productImage((int)$target['product_id'], $target['variant_id']);
+    }
+
+    /**
+     * 新站商品的圖，和核心結帳時一樣：規格有圖用規格的，否則用商品主圖（規格要是這件商品的）。
+     * 商品不在、兩個都沒有、網址超過欄位長度或含控制字元、讀取出錯，都回空網址和原因碼，不擋訂單。
+     *
+     * @return array{url: string, code: string}
+     */
+    private function productImage(int $productId, ?int $variantId): array
+    {
+        $key = $productId . ':' . (int)$variantId;
+        if (isset($this->productImages[$key])) {
+            return $this->productImages[$key];
+        }
+
+        global $wpdb;
+        $products = $wpdb->prefix . YS_ECOMMERCE_TABLE_PREFIX . 'products';
+        $variants = $wpdb->prefix . YS_ECOMMERCE_TABLE_PREFIX . 'product_variants';
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT p.id AS product_id, p.image_url AS product_image, v.image_url AS variant_image FROM {$products} p LEFT JOIN {$variants} v ON v.id = %d AND v.product_id = p.id WHERE p.id = %d",
+            (int)$variantId,
+            $productId
+        ), ARRAY_A);
+        if ((string)($wpdb->last_error ?? '') !== '') {
+            return ['url' => '', 'code' => 'read_failed']; // 不記住：下一項再讀一次。
+        }
+        $row = is_object($row) ? get_object_vars($row) : $row;
+        if (!is_array($row)) {
+            return $this->productImages[$key] = ['url' => '', 'code' => 'product_unmatched'];
+        }
+
+        $variantImage = is_string($row['variant_image'] ?? null) ? trim($row['variant_image']) : '';
+        $url = $variantImage !== '' ? $variantImage : (is_string($row['product_image'] ?? null) ? trim($row['product_image']) : '');
+        $code = match (true) {
+            $url === '' => 'image_missing',
+            mb_strlen($url, 'UTF-8') > self::IMAGE_URL_MAX || preg_match('/[\x00-\x1F\x7F]/', $url) === 1 => 'url_invalid',
+            default => 'imported',
+        };
+
+        return $this->productImages[$key] = ['url' => $code === 'imported' ? $url : '', 'code' => $code];
+    }
+
+    /**
+     * 這張單現在的明細（編號、商品、規格、圖、meta）。讀取出錯丟 order_items_unreadable：
+     * 覆蓋時讀不到原本的圖就不重建，免得把已經有的圖蓋掉。
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function itemRows(int $orderId): array
+    {
+        global $wpdb;
+        $table = self::itemsTable();
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT id, product_id, variant_id, image_url, meta FROM {$table} WHERE order_id = %d ORDER BY id", $orderId), ARRAY_A);
+        if ((string)($wpdb->last_error ?? '') !== '' || !is_array($rows)) {
+            throw new \RuntimeException('order_items_unreadable');
+        }
+
+        return array_values(array_map(static fn (mixed $row): array => is_object($row) ? get_object_vars($row) : (array)$row, $rows));
+    }
+
+    /**
+     * 重建前這張單各品項已經有的圖：舊站品項編號 → 網址。沒有舊站品項編號的對不回來，不算。
+     *
+     * @return array<string, string>
+     */
+    private function existingImages(int $orderId): array
+    {
+        $keep = [];
+        foreach ($this->itemRows($orderId) as $row) {
+            $url = is_string($row['image_url'] ?? null) ? trim($row['image_url']) : '';
+            $meta = json_decode((string)($row['meta'] ?? ''), true);
+            $sourceItemId = is_array($meta) && is_scalar($meta['source_item_id'] ?? null) ? (string)$meta['source_item_id'] : '';
+            if ($url !== '' && $sourceItemId !== '' && !isset($keep[$sourceItemId])) {
+                $keep[$sourceItemId] = $url;
+            }
+        }
+
+        return $keep;
+    }
+
+    /**
+     * 忽略模式遇到已經有明細的訂單：只補空著的圖（從那一項現在的商品、規格找），已經有圖的不動。
+     * 每一句都是「還空著才寫」的條件更新、只改圖這一欄，重跑不會重複寫。結果記進欄位摘要。
+     */
+    private function fillItemImages(int $orderId): void
+    {
+        try {
+            $rows = $this->itemRows($orderId);
+        } catch (\RuntimeException $e) {
+            unset($e);
+            $this->fields?->add('item_image', 'read_failed');
+            return;
+        }
+
+        global $wpdb;
+        $table = self::itemsTable();
+        $placeholder = $this->existingPlaceholderProduct();
+        $written = false;
+        foreach ($rows as $row) {
+            if (is_string($row['image_url'] ?? null) && trim($row['image_url']) !== '') {
+                $this->fields?->add('item_image', 'kept_existing');
+                continue;
+            }
+            $productId = (int)($row['product_id'] ?? 0);
+            if ($productId <= 0 || $productId === $placeholder) {
+                $this->fields?->add('item_image', 'product_unmatched');
+                continue;
+            }
+            $variantId = (int)($row['variant_id'] ?? 0);
+            $image = $this->productImage($productId, $variantId > 0 ? $variantId : null);
+            if ($image['url'] === '') {
+                $this->fields?->add('item_image', $image['code']);
+                continue;
+            }
+            $affected = $wpdb->query($wpdb->prepare(
+                "UPDATE {$table} SET image_url = %s WHERE id = %d AND order_id = %d AND (image_url IS NULL OR image_url = '')",
+                $image['url'],
+                (int)($row['id'] ?? 0),
+                $orderId
+            ));
+            $this->fields?->add('item_image', match (true) {
+                $affected === 1 => 'imported',
+                $affected === 0 => 'kept_existing', // 剛好被別處補上了
+                default => 'write_failed',
+            });
+            $written = $written || $affected === 1;
+        }
+        if ($written && method_exists(self::YS_ORDER, 'forget')) {
+            (self::YS_ORDER)::forget($orderId);
+        }
+    }
+
+    /** 占位商品的編號；站上沒有就回 0（只用來認明細，不建）。 */
+    private function existingPlaceholderProduct(): int
+    {
+        $class = self::YS_PRODUCT;
+        $existing = method_exists($class, 'find_by_sku') ? $class::find_by_sku(self::PLACEHOLDER_SKU) : null;
+
+        return is_object($existing) ? (int)($existing->id ?? 0) : 0;
     }
 
     private function ensurePlaceholderProduct(): int
     {
         $class = self::YS_PRODUCT;
-        $sku = 'YS-WC-IMPORTED-ITEM';
+        $sku = self::PLACEHOLDER_SKU;
         $existing = method_exists($class, 'find_by_sku') ? $class::find_by_sku($sku) : null;
         if ($existing) {
             return (int)$existing->id;
@@ -1326,7 +1601,7 @@ final class OrderImporter
 
     /**
      * 忽略模式遇到已匯入、但一項明細都沒有的訂單（核心 3.0 起已取消、付款失敗、已退款的單被擋掉明細）：照套件補上。
-     * 已經有明細的不動，所以補過再匯也不會重複。補了幾項記在報告（order_items_backfilled）。
+     * 已經有明細的不加明細，只補空著的圖（fillItemImages()），所以補過再匯也不會重複。補了幾項記在報告（order_items_backfilled）。
      */
     private function backfillMissingItems(int $jobId, string $fingerprint, int $orderId, array $record): void
     {
@@ -1335,6 +1610,7 @@ final class OrderImporter
             return;
         }
         if ($this->itemCount($orderId) > 0) {
+            $this->fillItemImages($orderId);
             return;
         }
 

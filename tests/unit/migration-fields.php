@@ -172,6 +172,11 @@ namespace {
     check(str_starts_with($sentence, '會員密碼：已匯入 3 筆；來源沒有這項資料 1 筆；沒有寫入 3 筆：') && str_contains($sentence, '（kept_existing）')
         && str_contains($sentence, '忘記密碼') && str_ends_with($sentence, '。'), 'summary lists imported, missing and every skip reason with its code');
     check(Fields::summary('birthday', []) === '生日：這一批沒有資料。', 'empty summary says there was nothing');
+    foreach (['delivery_time', 'subscription_delivery_time', 'subscription_note'] as $infoField) {
+        $line = Fields::summary($infoField, ['imported' => 3, 'missing' => 1, 'kept_existing' => 2]);
+        check(substr_count($line, '來源沒有這項資料') === 1 && str_contains($line, '已匯入 3 筆；來源沒有這項資料 1 筆；新站已有') && !str_contains($line, '沒有帶 '),
+            "SM {$infoField}: each count is said once (missing is not repeated as an info code)");
+    }
     check(str_contains(Fields::summary('pickup_store', ['zzz' => 1]), '其他 1 筆（zzz）'), 'an unknown code is still listed');
 
     // ── subscription delivery details: the plan codes are facts about the source, the bind line says what was written ──

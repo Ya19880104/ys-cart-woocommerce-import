@@ -123,7 +123,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/YSCwciFieldReport.php', 'Packages/ManifestValidator.php', 'Packages/PackageReader.php',
         'Woo/YSCwciSourceFields.php', 'Woo/DownloadPermissionExporter.php', 'Tokens/YSCwciTokenPicker.php', 'YsCart/YSCwciPlainName.php', 'Woo/OrderExporter.php',
-        'Woo/YSCwciMeianSource.php', 'YsCart/YSCwciMeianCarry.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'YsCart/OrderMapper.php'] as $file) {
+        'Woo/YSCwciMeianSource.php', 'YsCart/YSCwciMeianCarry.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'YsCart/OrderMapper.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require_once $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 

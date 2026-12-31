@@ -26,6 +26,8 @@ namespace {
     }
     final class FakeOrder {
         public array $meta = [];
+        public string $note = '';
+        public function get_customer_note(): string { return $this->note; }
         public function __construct(private int $id, private string $status, private int $created, private ?int $paid, private string $txn) {}
         public function get_id(): int { return $this->id; }
         public function get_status(): string { return $this->status; }
@@ -35,6 +37,9 @@ namespace {
         public function get_meta(string $key): mixed { $GLOBALS['metaReads'][] = $key; return $this->meta[$key] ?? ''; }
     }
     final class FakeSub {
+        /** the subscription's own customer note */
+        public string $note = '';
+        public function get_customer_note(): string { return $this->note; }
         /** the subscription's own meta (pickup store keys); reads are not logged */
         public array $meta = [];
         public function get_meta(string $key): mixed { return $this->meta[$key] ?? ''; }
@@ -172,6 +177,17 @@ namespace {
     $sub = fixture(); $sub->parent = null;
     $row = Exporter::serializeSubscription($sub, $lister);
     check($row['parent_order_id'] === '' && $row['parent_paid'] === false, 'missing initial order is exported as empty');
+    // 0.9.1: periods paid on the old site (initial order and renewals that are processing or completed)
+    check((Exporter::serializeSubscription(fixture(), $lister)['paid_periods'] ?? null) === 2, 'PP1 the initial order and one completed renewal are two paid periods; a failed renewal is not');
+    $sub = fixture(); $sub->parent = new FakeOrder(900, 'pending', 1780270000, null, '');
+    $GLOBALS['orders'][960] = new FakeOrder(960, 'processing', 1781500000, null, '');
+    $GLOBALS['orders'][970] = new FakeOrder(970, 'wc-refunded', 1781600000, 1781600100, 'T3');
+    $sub->renewals = [950, 930, 960, 970];
+    check((Exporter::serializeSubscription($sub, $lister)['paid_periods'] ?? null) === 2, 'PP2 an unpaid initial order and a refunded renewal are not counted; a processing renewal is');
+    $sub = fixture(); $sub->parent = null; $sub->renewals = [];
+    check((Exporter::serializeSubscription($sub, $lister)['paid_periods'] ?? null) === 0, 'PP3 no initial order and no renewal: 0');
+    $sub = fixture(); $sub->parent = new FakeOrder(900, 'wc-completed', 1780270000, null, ''); $sub->renewals = [];
+    check((Exporter::serializeSubscription($sub, $lister)['paid_periods'] ?? null) === 1, 'PP4 the wc- prefix of a status is ignored');
     $sub = fixture(); $sub->manual = true; $sub->status = 'wc-on-hold';
     $row = Exporter::serializeSubscription($sub, $lister);
     check($row['requires_manual_renewal'] === true && $row['status'] === 'on-hold', 'manual flag and status prefix are normalized');
@@ -239,6 +255,21 @@ namespace {
     check(($row['fees_count'] ?? null) === 2 && ($row['fees'] ?? null) === [['total' => '0', 'tax_total' => '0'], ['total' => '30.5', 'tax_total' => '0']]
         && !str_contains(json_encode($row, JSON_UNESCAPED_UNICODE) ?: '', 'Secret fee name'), 'FE1 each fee line is exported as its total and tax, without its name');
     check((Exporter::serializeSubscription(fixture(), $lister)['fees'] ?? null) === [], 'FE2 no fee line, an empty list');
+
+    // Preferred delivery time: the subscription's own three fields, as they are; none of them, null (the key is still there).
+    $sub = fixture(); $sub->meta = ['可收貨時間' => '14~18時', '可收貨時間限宅配運送' => '', '_wpbr_tcat_delivery_time' => '04'];
+    $sub->parent->meta['可收貨時間'] = '13時前';
+    $row = Exporter::serializeSubscription($sub, $lister);
+    check(($row['delivery_time'] ?? null) === ['可收貨時間' => '14~18時', '_wpbr_tcat_delivery_time' => '04'],
+        'DT1 the subscription export carries its own delivery time fields as they are (empty ones left out), not the first order\'s');
+    $row = Exporter::serializeSubscription(fixture(), $lister);
+    check(array_key_exists('delivery_time', $row) && $row['delivery_time'] === null, 'DT2 a subscription without them exports null under the key');
+
+    // The subscription's own customer note, never the first or a renewal order's.
+    $sub = fixture(); $sub->note = '請放管理室'; $sub->parent->note = '首期的備註';
+    check((Exporter::serializeSubscription($sub, $lister)['customer_note'] ?? null) === '請放管理室', 'CN1 the subscription export carries its own customer note');
+    $sub = fixture(); $sub->parent->note = '首期的備註';
+    check((Exporter::serializeSubscription($sub, $lister)['customer_note'] ?? null) === '', 'CN2 no note on the subscription: empty, the first order\'s is not taken');
 
     echo "Subscription exporter: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

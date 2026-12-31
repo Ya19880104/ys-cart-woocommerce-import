@@ -10,7 +10,8 @@ use YangSheep\YsCartWooImport\Rest\BackupController;
 
 final class RestController
 {
-    public const NAMESPACE = 'ys-cart-wc-import/v1';
+    // 類別常數叫 NAMESPACE 在 PHP 8.6 會出現棄用提醒，所以改名；值不變。
+    public const REST_NAMESPACE = 'ys-cart-wc-import/v1';
     private const CORE_ROUTE_PREFIX = '/admin/woocommerce-import';
     private const CORE_REGISTRAR = '\\YangSheep\\Ecommerce\\Api\\Admin\\YSAdminRouteRegistrar';
 
@@ -18,16 +19,16 @@ final class RestController
 
     public function registerCoreRoutes(string $registrar = ''): void
     {
-        if ($this->routesRegistered || !class_exists($registrar) || !defined($registrar . '::NAMESPACE')) {
+        if ($this->routesRegistered) {
             return;
         }
 
-        $namespace = $registrar::NAMESPACE;
-        if (!is_string($namespace) || trim($namespace, '/') === '') {
+        $namespace = self::coreNamespace($registrar);
+        if ($namespace === null) {
             return;
         }
 
-        $this->registerRoutes(trim($namespace, '/'), self::CORE_ROUTE_PREFIX);
+        $this->registerRoutes($namespace, self::CORE_ROUTE_PREFIX);
     }
 
     public function registerFallbackRoutes(): void
@@ -36,20 +37,43 @@ final class RestController
             return;
         }
 
-        $this->registerRoutes(self::NAMESPACE, '');
+        $this->registerRoutes(self::REST_NAMESPACE, '');
     }
 
     public static function apiPath(): string
     {
-        $registrar = self::CORE_REGISTRAR;
-        if (class_exists($registrar) && defined($registrar . '::NAMESPACE')) {
-            $namespace = $registrar::NAMESPACE;
-            if (is_string($namespace) && trim($namespace, '/') !== '') {
-                return '/' . trim($namespace, '/') . self::CORE_ROUTE_PREFIX;
-            }
+        $namespace = self::coreNamespace(self::CORE_REGISTRAR);
+        if ($namespace !== null) {
+            return '/' . $namespace . self::CORE_ROUTE_PREFIX;
         }
 
-        return '/' . self::NAMESPACE;
+        return '/' . self::REST_NAMESPACE;
+    }
+
+    /**
+     * 核心路由註冊器的命名空間（前後的斜線去掉）。
+     * 先讀新名 REST_NAMESPACE（YS CART 3.0.7 起），沒有這個常數才讀舊名 NAMESPACE（3.0.5、3.0.6 只有舊名）。
+     * 類別不存在、兩個常數都沒有、或值是空的，回 null：照舊不掛到核心底下。
+     */
+    private static function coreNamespace(string $registrar): ?string
+    {
+        if (!class_exists($registrar)) {
+            return null;
+        }
+
+        if (defined($registrar . '::REST_NAMESPACE')) {
+            $namespace = constant($registrar . '::REST_NAMESPACE');
+        } elseif (defined($registrar . '::NAMESPACE')) {
+            $namespace = constant($registrar . '::NAMESPACE');
+        } else {
+            return null;
+        }
+
+        if (!is_string($namespace) || trim($namespace, '/') === '') {
+            return null;
+        }
+
+        return trim($namespace, '/');
     }
 
     private function registerRoutes(string $namespace, string $prefix): void

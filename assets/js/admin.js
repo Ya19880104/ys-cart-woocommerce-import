@@ -199,13 +199,30 @@
         `;
     };
 
+    // 上一次畫出的工作列表（JSON）。列表每 15 秒重新讀一次：資料沒變就不重畫。
+    let renderedJobs = '';
     const renderJobs = (items) => {
-        if (!Array.isArray(items) || !items.length) {
+        const list = Array.isArray(items) ? items : [];
+        const signature = JSON.stringify(list);
+        // 資料沒變、列表也還在：不重畫，按鈕不會被換掉，打開的匯入報告與頁面位置都不動。
+        if (signature === renderedJobs && jobs.querySelector('[data-job-id], .ys-cwci-empty')) {
+            return;
+        }
+        renderedJobs = signature;
+        if (!list.length) {
             renderEmptyJobs();
             return;
         }
 
-        jobs.innerHTML = items.map((job) => {
+        // 有變才重畫；打開著的匯入報告（內容與頁數）原樣放回去，頁面高度不變、不會跳。
+        const openReports = new Map();
+        jobs.querySelectorAll('[data-ys-cwci-job-details]').forEach((panel) => {
+            if (!panel.hidden && panel.innerHTML !== '') {
+                openReports.set(Number(panel.getAttribute('data-ys-cwci-job-details')), panel.innerHTML);
+            }
+        });
+
+        jobs.innerHTML = list.map((job) => {
             const status = String(job.status || 'pending');
             const progress = progressOf(job);
             const entity = entityLabels[job.entity] || job.entity || '未知';
@@ -255,6 +272,14 @@
                 </article>
             `;
         }).join('');
+
+        openReports.forEach((html, id) => {
+            const panel = jobs.querySelector(`[data-ys-cwci-job-details="${id}"]`);
+            if (panel) {
+                panel.innerHTML = html;
+                panel.hidden = false;
+            }
+        });
     };
 
     const loadJobs = () => api(`${apiPath}/jobs`)

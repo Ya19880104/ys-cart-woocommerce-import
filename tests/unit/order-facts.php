@@ -291,7 +291,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/Transaction.php', 'Database/ErrorRepository.php', 'Database/YSCwciFieldReport.php',
         'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciBirthday.php', 'YsCart/YSCwciLineOptions.php', 'YsCart/YSCwciOrderImportPolicy.php',
-        'YsCart/YSCwciRefunds.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'YsCart/OrderMapper.php', 'YsCart/YSCwciPlainName.php', 'YsCart/OrderImporter.php'] as $file) { require $root . '/src/' . $file; }
+        'YsCart/YSCwciRefunds.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'YsCart/OrderMapper.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciDeliveryTime.php', 'YsCart/OrderImporter.php'] as $file) { require $root . '/src/' . $file; }
     foreach (['YsCart/YSCwciOrderItemFailed.php', 'YsCart/YSCwciInvoiceImport.php'] as $file) { if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } }
 
     $pass = 0; $fail = 0;

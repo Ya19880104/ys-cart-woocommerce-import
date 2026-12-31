@@ -46,7 +46,7 @@ final class YSCwciFieldGuard
         'download_limit' => '下載次數', 'download_expiry_days' => '下載期限', 'access_type' => '存取方式', 'weight' => '重量', 'length' => '長',
         'width' => '寬', 'height' => '高', 'billing_period' => '週期', 'billing_interval' => '間隔', 'trial_days' => '試用', 'attributes' => '選項',
         'requires_shipping_override' => '運送', 'has_digital_override' => '數位內容', 'is_active' => '啟用狀態', 'axes' => '規格選項',
-        'category_ids' => '分類', 'cat_name' => '名稱', 'cat_description' => '說明', 'cat_image' => '圖片', 'cat_sort' => '排序', 'cat_parent' => '上層分類',
+        'category_ids' => '分類', 'sort_order' => '排序', 'cat_name' => '名稱', 'cat_description' => '說明', 'cat_image' => '圖片', 'cat_sort' => '排序', 'cat_parent' => '上層分類',
         'cat_seo_title' => '搜尋標題', 'cat_seo_description' => '搜尋說明',
     ];
 
@@ -87,7 +87,7 @@ final class YSCwciFieldGuard
         $kept = [];
         foreach (self::hashes($data) as $field => $unused) {
             $known = array_filter([$record['fields'][$field] ?? null, $record['pending'][$field] ?? null], 'is_string');
-            if ($known === [] || !array_key_exists($field, $current) || in_array(self::hash($field, $current[$field]), $known, true)) {
+            if ($known === [] || !array_key_exists($field, $current) || self::seen($field, $current[$field], $known, $data)) {
                 continue;
             }
             if ($field === 'is_active' && (int)$current[$field] === 1) {
@@ -110,7 +110,7 @@ final class YSCwciFieldGuard
     {
         $fields = self::fields($record);
         foreach (is_array($record['pending'] ?? null) ? $record['pending'] : [] as $field => $hash) {
-            if (is_string($field) && is_string($hash) && is_array($current) && array_key_exists($field, $current) && self::hash($field, $current[$field]) === $hash) {
+            if (is_string($field) && is_string($hash) && is_array($current) && array_key_exists($field, $current) && self::seen($field, $current[$field], [$hash], $data)) {
                 $fields[$field] = $hash;
             }
         }
@@ -197,6 +197,33 @@ final class YSCwciFieldGuard
         return is_array($record['fields'] ?? null) ? array_filter($record['fields'], 'is_string') : [];
     }
 
+    /**
+     * 新站現在的值是不是紀錄裡的其中一個雜湊（就是匯入寫的那個值）。
+     * 0.9.0 寫的紀錄另照當時的整理再比一次，升級後第一次覆蓋匯入才不會誤判：規格選項當時照鍵的順序算，所以照新站讀回的順序
+     * 與這次匯出的順序各算一次（MySQL 8 的 JSON 欄位會重排鍵）；試用天數當時把空值算成空字串。
+     *
+     * @param list<string> $known
+     */
+    private static function seen(string $field, mixed $value, array $known, array $data): bool
+    {
+        $canons = [self::canon($field, $value)];
+        if ($field === 'attributes') {
+            $now = self::attributeMap($value);
+            $order = array_intersect_key(array_flip(array_map('strval', array_keys(self::attributeMap($data[$field] ?? null)))), $now);
+            $canons[] = (string)json_encode($now, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $canons[] = (string)json_encode(array_replace($order, $now), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        } elseif ($field === 'trial_days' && $canons[0] === '0') {
+            $canons[] = '';
+        }
+        foreach (array_unique($canons) as $canon) {
+            if (in_array(substr(sha1($field . "\0" . $canon), 0, 20), $known, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static function canon(string $field, mixed $value): string
     {
         if (in_array($field, self::AMOUNTS, true)) {
@@ -205,15 +232,17 @@ final class YSCwciFieldGuard
         if (in_array($field, self::DECIMALS, true)) {
             return number_format(is_numeric($value) ? (float)$value : 0.0, 2, '.', '');
         }
+        if ($field === 'trial_days') {
+            // 沒有試用：匯入寫 0，新站可能存成空值，兩個相同。
+            return is_numeric($value) ? (string)(int)$value : '0';
+        }
         if (in_array($field, self::INTS, true)) {
             return is_numeric($value) ? (string)(int)$value : '';
         }
         if ($field === 'attributes') {
-            $list = is_string($value) ? json_decode($value, true) : $value;
-            $clean = [];
-            foreach (is_array($list) ? $list : [] as $key => $option) {
-                $clean[self::text('title', (string)$key)] = is_scalar($option) ? self::text('title', (string)$option) : '';
-            }
+            // 選項不分鍵的順序：MySQL 8 的 JSON 欄位存檔時會重排鍵（MariaDB 照原順序）。
+            $clean = self::attributeMap($value);
+            ksort($clean, SORT_STRING);
 
             return (string)json_encode($clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
@@ -228,7 +257,7 @@ final class YSCwciFieldGuard
 
             return (string)json_encode($ids);
         }
-        if ($field === 'cat_sort') {
+        if ($field === 'cat_sort' || $field === 'sort_order') {
             return is_numeric($value) ? (string)max(0, (int)$value) : '0';
         }
         if ($field === 'cat_parent') {
@@ -284,6 +313,22 @@ final class YSCwciFieldGuard
         }
 
         return $out;
+    }
+
+    /**
+     * 規格的選項（名稱 → 值），照原來的順序；名稱與值照新站後台的整理。可以是陣列或 JSON 字串。
+     *
+     * @return array<string, string>
+     */
+    private static function attributeMap(mixed $value): array
+    {
+        $list = is_string($value) ? json_decode($value, true) : $value;
+        $clean = [];
+        foreach (is_array($list) ? $list : [] as $key => $option) {
+            $clean[self::text('title', (string)$key)] = is_scalar($option) ? self::text('title', (string)$option) : '';
+        }
+
+        return $clean;
     }
 
     /** 文字欄位：照新站後台存檔用的整理（核心有就用核心的），換行統一、去掉前後空白。 */

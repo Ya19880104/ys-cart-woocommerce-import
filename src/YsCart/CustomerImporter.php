@@ -163,6 +163,9 @@ final class CustomerImporter
         if ($write) {
             [$data, $digests] = $this->guardAddresses($sourceId, (int)$customerId, $record, $userId, $data, $previous, $existedBefore);
         }
+        // 既有會員「更新」：寫入前讀新站現在的資料（留一份快照），寫完列出換成舊站內容的欄位（只列編號與欄位名）。
+        $before = $write && $existedBefore && method_exists($class, 'find') ? $class::find((int)$customerId) : null;
+        $before = is_object($before) ? get_object_vars($before) : null;
         // 核心沒寫進去回 false（例如會員身分保護擋下）：這一筆算失敗，不當作已匯入。
         if (method_exists($class, 'update') && $write && $class::update((int)$customerId, $data) === false) {
             throw new \RuntimeException($existedBefore ? 'Unable to update YS CART customer.' : 'Unable to fill new YS CART customer.');
@@ -178,8 +181,16 @@ final class CustomerImporter
             $this->fields?->listId('birthday_young_member', '會員 ' . $sourceId);
         }
         // 註冊日與帳號的名字、姓氏：只寫匯入新建的帳號，兩種模式都做（見 YSCwciAccountFacts）。
-        foreach (YSCwciAccountFacts::bring($userId, (int)$customerId, $record, $fingerprint, $mode) as $field => $code) {
+        $facts = YSCwciAccountFacts::bring($userId, (int)$customerId, $record, $fingerprint, $mode);
+        foreach ($facts as $field => $code) {
             $this->fields?->add($field, $code);
+        }
+        $restored = $before !== null ? self::restoredLabels($data, $before) : [];
+        if ($write && $existedBefore && $facts['account_name'] === 'imported') {
+            $restored[] = '帳號姓名';
+        }
+        if ($restored !== []) {
+            $this->fields?->listId('customer_restored', '會員 ' . $sourceId . '：' . implode('、', $restored));
         }
         // 舊站的角色：只給同一來源匯入新建的帳號，新站有、權限不超過一般顧客的才加（見 YSCwciCustomerRoles）。
         $roles = YSCwciCustomerRoles::bring($userId, $record, $fingerprint);
@@ -199,6 +210,37 @@ final class CustomerImporter
         );
 
         return (int)$customerId;
+    }
+
+    /**
+     * 會員「更新」時，新站原本有內容、跟這次要寫的（舊站的）不同、被換成舊站內容的欄位名稱（報告用，不回任何值）。
+     * 新站原本空白、這次補上的不算。只比這次真的要寫的欄位：勾「保留新站改過的地址」保留的那一組不在 $data 裡，不算。
+     * 帳單、收件各算一項。新站改過的和舊站在上次匯入之後改過的分不出來，都算。前後空白、換行寫法不算。
+     *
+     * @param array<string, mixed> $data   這次要寫進會員資料的欄位
+     * @param array<string, mixed> $before 寫入前新站的會員資料
+     * @return list<string>
+     */
+    private static function restoredLabels(array $data, array $before): array
+    {
+        $text = static fn (mixed $value): string => is_scalar($value) ? trim(str_replace("\r\n", "\n", (string)$value)) : '';
+        $replaced = static fn (string $field, mixed $value): bool => $text($before[$field] ?? null) !== '' && $text($value) !== $text($before[$field] ?? null);
+        $out = [];
+        foreach (['display_name' => '名稱', 'phone' => '電話', 'country' => '國家'] as $field => $label) {
+            if (array_key_exists($field, $data) && $replaced($field, $data[$field])) {
+                $out[] = $label;
+            }
+        }
+        foreach (['billing' => '帳單資料', 'shipping' => '收件資料'] as $prefix => $label) {
+            foreach ($data as $field => $value) {
+                if (is_string($field) && str_starts_with($field, $prefix . '_') && $replaced($field, $value)) {
+                    $out[] = $label;
+                    break;
+                }
+            }
+        }
+
+        return $out;
     }
 
     /**
@@ -306,17 +348,21 @@ final class CustomerImporter
         return [$data, $digests];
     }
 
-    /** 台灣地址轉換的結果記進欄位摘要；沒轉的列出舊站會員編號（不寫地址內容）。 */
+    /** 台灣地址轉換的結果記進欄位摘要；沒轉的、鄉鎮市區讀不到的列出舊站會員編號（不寫地址內容）。 */
     private function noteTaiwan(string $sourceId, array $record): void
     {
         foreach (['billing', 'shipping'] as $prefix) {
             if ($this->fields === null || !is_array($record[$prefix] ?? null)) {
                 continue;
             }
-            $code = OrderMapper::addressCode($record[$prefix])['code'];
+            $result = OrderMapper::addressCode($record[$prefix]);
+            $code = $result['code'];
             $this->fields->add('tw_' . $prefix . '_address', $code);
             if (in_array($code, ['left_as_is', 'address_not_split'], true)) {
                 $this->fields?->listId('tw_not_converted_customer', $sourceId);
+            }
+            if ($result['reason'] === 'district_missing') {
+                $this->fields?->listId('tw_district_missing_customer', $sourceId);
             }
         }
     }

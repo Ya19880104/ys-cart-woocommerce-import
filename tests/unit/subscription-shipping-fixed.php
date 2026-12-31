@@ -302,7 +302,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciLineOptions.php',
-        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
+        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -1506,6 +1506,28 @@ namespace {
         && !isset($lists($db)['tw_not_converted_subscription']), 'LY2 the report lists the subscription with the next step -- ' . implode(',', array_keys($lists($db))));
     check(!str_contains((string)json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '沒有縣市的路') && !str_contains((string)json_encode($db->errors, JSON_UNESCAPED_UNICODE), '沒有縣市的路'),
         'LY2 no address text in the report');
+    $db = freshDb([subRow(['recipient' => ['address' => ['state' => '台北市', 'city' => '', 'address_1' => '只有縣市的路 4 號']]])]);
+    runBatch();
+    check((Gate::$binds[0][1]['billing_city'] ?? '') === '台北市' && (Gate::$binds[0][1]['billing_district'] ?? 'x') === '' && (Gate::$binds[0][1]['billing_state'] ?? 'x') === ''
+        && (Gate::$binds[0][1]['billing_address'] ?? '') === '只有縣市的路 4 號' && (summaryOf($db)['tw_recipient_address'] ?? null) === ['county_only' => 1],
+        'LY2b the county only: bound with the county in city and the township empty (never the county)');
+    check(($lists($db)['tw_district_missing_subscription']['ids'] ?? null) === ['#501'] && str_contains($lists($db)['tw_district_missing_subscription']['message'] ?? '', '鄉鎮讀不到')
+        && !isset($lists($db)['recipient_city_missing']) && !isset($lists($db)['tw_not_converted_subscription'])
+        && !str_contains((string)json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '只有縣市的路'),
+        'LY2c and listed under "township unreadable", with no address text -- ' . implode(',', array_keys($lists($db))));
+    $db = freshDb([subRow(['recipient' => ['address' => ['state' => '台北市', 'city' => '', 'postcode' => '106', 'address_1' => '大安區只有縣市的路 5 號']]])]);
+    runBatch();
+    check((Gate::$binds[0][1]['billing_district'] ?? '') === '大安區' && (Gate::$binds[0][1]['billing_address'] ?? '') === '大安區只有縣市的路 5 號'
+        && !isset($lists($db)['tw_district_missing_subscription']), 'LY2d the township at the start of the street is filled, the street unchanged, not listed');
+    $db = freshDb([subRow(['recipient' => ['address' => ['state' => '台北市', 'city' => '', 'address_1' => '大安區只有縣市的路 5 號']]])]);
+    runBatch();
+    check((Gate::$binds[0][1]['billing_district'] ?? 'x') === '' && ($lists($db)['tw_district_missing_subscription']['ids'] ?? null) === ['#501'],
+        'LY2e the township at the start of the street is not that postcode\'s (100): not filled, listed');
+    $db = freshDb([subRow(['pickup_store' => ['layout' => 'tcat', 'id' => 'F12345', 'name' => 'S1', 'address' => 'R1'],
+        'recipient' => ['address' => ['state' => '台北市', 'city' => '', 'address_1' => '只有縣市的路 6 號']]])]);
+    runBatch(['shipping_method_map' => ['flat_rate:3' => 'ys_cvs']]);
+    check((Gate::$binds[0][1]['cvs_store_id'] ?? '') === 'F12345' && !isset($lists($db)['tw_district_missing_subscription']) && !isset($lists($db)['tw_not_converted_subscription']),
+        'LY2f a convenience-store subscription is not listed for its home address (the store is what is delivered to)');
     $db = $setUp($wooLayout);
     Gate::$bindAnswers = [$boundDifferent, $alreadyBound];
     runBatch();

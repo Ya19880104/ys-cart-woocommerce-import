@@ -32,6 +32,11 @@ use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
  *
  * 字元集與另一個網站：
  * - 連線字元集不是 utf8／utf8mb3／utf8mb4／latin1／ascii／binary 就拒絕還原（第一個查詢之前）。
+ * - 0.9.1：寫暫存表的句子不經 WordPress 依資料表字元集的檢查（pre_get_table_charset，只認這次的暫存表名，
+ *   還原結束就拿掉）；欄位混用字元集的表會被它當成 ascii，一列中文就整份還原不了。
+ * - 0.9.1：換表前確認還在同一條資料庫連線上，途中斷線又自動接回的（沒提交的列已經不見）不換表；
+ *   下載時同樣要在同一條連線上讀完（斷線後快照已經不在），有資料表的結構或資料列讀不出來也停止輸出、不簽章，
+ *   哪一張表記進錯誤紀錄。
  * - 同一個資料庫裡前綴重疊的另一個網站（另有自己的 options 表與 siteurl）不傾印、不還原。
  * - 金鑰、還原鎖與存放狀態在 RENAME 之前就寫進暫存的 options 表，換表一次到位；換表後清物件快取。
  * - 已知限制：觸發器、預存程序、事件不在備份裡，還原後原表的觸發器會跟著舊表一起刪掉；
@@ -78,6 +83,8 @@ final class SqlBackupManager
     private const TAIL_BYTES = 4096;
     private const RESTORE_LOCK_TTL = 7200;
     private const COMMIT_EVERY = 500;
+    /** 下載與還原時記在連線上的隨機記號（連線變數，重新連線後是空的）。 */
+    private const CONNECTION_MARK = '@ys_cwci_restore_connection';
     /**
      * 傾印時不寫進備份、還原時沿用換表前線上值的 option：
      * - 簽章金鑰（外流就能替假備份簽章）、還原鎖（跟著回來會擋住之後的還原）。
@@ -128,6 +135,8 @@ final class SqlBackupManager
     public const LOG_UNEXPECTED = '還原途中發生非預期的錯誤，已停止還原。請依例外類別與位置排除原因後再還原。';
     public const LOG_OLD_TABLES = '換下來的舊資料表沒有刪掉，下次還原時會自動清除。';
     public const LOG_CONSTRAINT = '有外鍵或 CHECK 約束沒能補回，請依資料表與錯誤碼補上。';
+    public const LOG_DUMP_READ = '下載備份時有資料表讀不出來，已停止，那份備份不完整。請修好這張資料表後再下載一次。';
+    public const LOG_DUMP_RECONNECTED = '下載備份途中資料庫連線中斷過，已停止，那份備份不完整。請再下載一次；一再發生請洽主機商。';
 
     /** 最近一次失敗的資料庫錯誤原文（只用來取錯誤碼與表名，不寫進錯誤表、不給畫面）。 */
     private string $lastDbError = '';
@@ -197,6 +206,9 @@ final class SqlBackupManager
         $this->hash = self::signatureContext($key);
 
         // 整份傾印在同一個一致性快照裡讀（InnoDB）；MyISAM 等不支援交易的表不受快照保護。
+        // 途中斷線、$wpdb 又自己接回的話快照就不在了，LIMIT／OFFSET 接著讀會漏列：先在連線上記號，簽章前讀回。
+        $mark = bin2hex(random_bytes(16));
+        $wpdb->query('SET ' . self::CONNECTION_MARK . " = '{$mark}'");
         $wpdb->query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         $wpdb->query('START TRANSACTION WITH CONSISTENT SNAPSHOT');
         try {
@@ -204,6 +216,10 @@ final class SqlBackupManager
             $this->writeHeader($handle, $this->excludedSummary($live, $excluded));
             foreach ($this->getTables($live, $excluded) as $table) {
                 $this->writeTable($handle, $table);
+            }
+            if ($wpdb->get_var('SELECT ' . self::CONNECTION_MARK) !== $mark) {
+                $this->logDumpStopped(self::LOG_DUMP_RECONNECTED, []);
+                throw new RuntimeException(__('下載途中資料庫連線中斷過，備份沒有完成。請再下載一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import'));
             }
             $this->write($handle, "\n" . self::FOREIGN_KEYS_ON . "\n" . self::COMPLETE_MARKER . "\n");
 
@@ -598,7 +614,18 @@ final class SqlBackupManager
         // 換表會換掉 options 表；先讀出換表前要沿用的那幾列。
         $carry = $this->carriedOptionRows($plan['tables'], $key);
 
+        // 0.9.1：欄位用兩種以上字元集的表（核心有好幾張），WordPress 會當成 ascii，句子裡一有中文就整句拒絕
+        // （「contains invalid data」），一列中文就讓整份備份還原不了。只對這次自己的暫存表不做這項檢查：
+        // 備份已驗過簽章、連線字元集也檢查過，值是從同一個資料庫原樣傾印的。還原結束（成功或失敗）都拿掉。
+        $ownStaging = array_fill_keys(array_map('strtolower', array_values($staging)), true);
+        $skipCharsetCheck = static function ($charset, $table) use ($ownStaging) {
+            return is_string($table) && isset($ownStaging[strtolower($table)]) ? 'binary' : $charset;
+        };
+        add_filter('pre_get_table_charset', $skipCharsetCheck, 10, 2);
+
+        $mark = bin2hex(random_bytes(16));
         try {
+            $this->run('SET ' . self::CONNECTION_MARK . " = '{$mark}'");
             $this->run('SET FOREIGN_KEY_CHECKS=0');
             $this->run('SET autocommit=0');
 
@@ -636,6 +663,11 @@ final class SqlBackupManager
             }
             $this->writeCarriedRows($carry, $staging);
             $this->run('COMMIT');
+            // 途中斷線的話，$wpdb 會自己接回、把同一句再送一次：沒提交的列已經不見，之後每一句（連提交）卻都成功。
+            // 記號跟著連線走，提交之後還在，才代表每一列都提交了；不在就不換表。
+            if ($wpdb->get_var('SELECT ' . self::CONNECTION_MARK) !== $mark) {
+                throw new RuntimeException(__('還原途中資料庫連線中斷過，暫存的資料不完整，已停止還原，原本的資料表沒有變動。請再還原一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import'));
+            }
 
             $live = [];
             foreach ($this->liveTables() as $name) {
@@ -668,6 +700,8 @@ final class SqlBackupManager
             }
             $this->logRestoreError(self::LOG_UNEXPECTED, YSCwciErrorFacts::fromThrowable($e));
             throw new RuntimeException(self::dbFailed());
+        } finally {
+            remove_filter('pre_get_table_charset', $skipCharsetCheck, 10);
         }
 
         // 交換完成。以下失敗不能再退回，只記警告：舊表留著下次還原時清，約束沒補上要管理者處理。
@@ -832,6 +866,40 @@ final class SqlBackupManager
         }
     }
 
+    /**
+     * 下載時有資料表讀不出來：哪一張表、錯誤碼記進錯誤紀錄（不寫原文），回傳要丟的例外。
+     * 檔尾沒有簽章，頁面說明下載不完整，還原不收。
+     */
+    private function dumpReadFailed(string $table): RuntimeException
+    {
+        global $wpdb;
+
+        $facts = YSCwciErrorFacts::fromText((string)$wpdb->last_error);
+        $facts['tables'] = [$table];
+        try {
+            // last_error 只有文字，錯誤號要向連線拿。
+            $number = isset($wpdb->dbh) && $wpdb->dbh instanceof \mysqli ? mysqli_errno($wpdb->dbh) : 0;
+            if ($number > 0) {
+                $facts['codes'] = array_values(array_unique(array_merge([(string)$number], $facts['codes'])));
+            }
+        } catch (\Throwable $e) {
+            // 拿不到錯誤號就只記表名。
+        }
+        $this->logDumpStopped(self::LOG_DUMP_READ, $facts);
+
+        return new RuntimeException(__('讀取資料表時資料庫回報錯誤，備份沒有完成。', 'ys-cart-woocommerce-import'));
+    }
+
+    /** @param array{codes?: list<string>, tables?: list<string>, columns?: list<string>} $facts */
+    private function logDumpStopped(string $sentence, array $facts): void
+    {
+        try {
+            (new ErrorRepository())->record(0, 'backup_download', '', $sentence . YSCwciErrorFacts::describe($facts));
+        } catch (\Throwable $e) {
+            // 錯誤表寫不進去不影響停止下載。
+        }
+    }
+
     /** 伺服器開了 NO_BACKSLASH_ESCAPES，或連線字元集不安全時，字串的解讀方式和白名單不同，不還原（在第一個查詢之前）。 */
     private function assertSqlModeCompatible(): void
     {
@@ -935,14 +1003,23 @@ final class SqlBackupManager
         }
     }
 
-    /** @return array<int, string> */
+    /**
+     * @return array<int, string>
+     * @throws RuntimeException 清單讀不出來時（拿到的是空的，當成沒有資料表會少備份、少換表）
+     */
     private function liveTables(): array
     {
         global $wpdb;
 
         $like = $wpdb->esc_like($wpdb->prefix) . '%';
+        $wpdb->last_error = '';
+        $names = (array)$wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', $like));
+        if ((string)$wpdb->last_error !== '') {
+            $this->lastDbError = (string)$wpdb->last_error;
+            throw new RuntimeException(__('讀取資料表清單時資料庫回報錯誤，已停止，資料沒有變動。請再試一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import'));
+        }
 
-        return array_values(array_map('strval', (array)$wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', $like))));
+        return array_values(array_map('strval', $names));
     }
 
     /**
@@ -1009,25 +1086,35 @@ final class SqlBackupManager
         global $wpdb;
 
         $quotedTable = $this->quoteIdentifier($table);
+        $wpdb->last_error = '';
         $create = $wpdb->get_row('SHOW CREATE TABLE ' . $quotedTable, ARRAY_N);
-        // 檢視表（VIEW）與讀不到結構的表不傾印；還原白名單也只接受 CREATE TABLE。
-        if (!is_array($create) || empty($create[1]) || stripos((string)$create[1], 'CREATE TABLE') !== 0) {
+        $structure = is_array($create) ? (string)($create[1] ?? '') : '';
+        if ((string)$wpdb->last_error === '' && preg_match('/^CREATE\s(?!TABLE\b).*\bVIEW\b/is', $structure) === 1) {
+            // 檢視表（VIEW）不傾印；還原白名單也只接受 CREATE TABLE。
             return;
+        }
+        // 讀不出結構就停：跳過的話，會簽出一份少了整張表的備份。
+        if ((string)$wpdb->last_error !== '' || stripos($structure, 'CREATE TABLE') !== 0) {
+            throw $this->dumpReadFailed($table);
         }
 
         $this->write($handle, "\n-- Table {$table}\n");
         $this->write($handle, "DROP TABLE IF EXISTS {$quotedTable};\n");
-        $this->write($handle, (string)$create[1] . ";\n");
+        $this->write($handle, $structure . ";\n");
 
-        $order = $this->primaryKeyOrder($quotedTable);
+        $order = $this->primaryKeyOrder($table);
         $skipSecrets = $this->isOptionsTable($table);
         $offset = 0;
         do {
+            $wpdb->last_error = '';
             $rows = $wpdb->get_results(
                 'SELECT * FROM ' . $quotedTable . $order . ' LIMIT ' . self::BATCH_SIZE . ' OFFSET ' . (int)$offset,
                 ARRAY_A
             );
-            $rows = is_array($rows) ? $rows : [];
+            // 讀失敗時回的也是空陣列：當成讀完的話，會簽出一份少了列的備份。
+            if (!is_array($rows) || (string)$wpdb->last_error !== '') {
+                throw $this->dumpReadFailed($table);
+            }
 
             foreach ($rows as $row) {
                 $row = (array)$row;
@@ -1045,14 +1132,18 @@ final class SqlBackupManager
         } while ($count === self::BATCH_SIZE);
     }
 
-    /** 分批讀取要有固定順序，否則 LIMIT/OFFSET 可能重複或漏列。沒有主鍵的表不排序。 */
-    private function primaryKeyOrder(string $quotedTable): string
+    /** 分批讀取要有固定順序，否則 LIMIT/OFFSET 可能重複或漏列。沒有主鍵的表不排序；讀不出主鍵就停止下載。 */
+    private function primaryKeyOrder(string $table): string
     {
         global $wpdb;
 
-        $keys = $wpdb->get_results('SHOW KEYS FROM ' . $quotedTable . " WHERE Key_name = 'PRIMARY'", ARRAY_A);
+        $wpdb->last_error = '';
+        $keys = $wpdb->get_results('SHOW KEYS FROM ' . $this->quoteIdentifier($table) . " WHERE Key_name = 'PRIMARY'", ARRAY_A);
+        if (!is_array($keys) || (string)$wpdb->last_error !== '') {
+            throw $this->dumpReadFailed($table);
+        }
         $columns = [];
-        foreach ((array)$keys as $key) {
+        foreach ($keys as $key) {
             $key = (array)$key;
             $name = (string)($key['Column_name'] ?? '');
             if ($name !== '') {

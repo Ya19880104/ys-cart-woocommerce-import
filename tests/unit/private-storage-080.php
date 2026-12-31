@@ -163,6 +163,10 @@ namespace {
     /** 記下清物件快取當下已送出的查詢數，測試用來確認是在換表之後清的。 */
     function wp_cache_flush() { $GLOBALS['ps080_cache_flush_at'][] = count($GLOBALS['wpdb']->queries ?? []); return true; }
     function apply_filters($hook, $value, ...$args) { return array_key_exists($hook, $GLOBALS['ps080_filters']) ? $GLOBALS['ps080_filters'][$hook] : $value; }
+    // 0.9.1：還原期間掛在暫存表上的字元集篩選（替身的 wpdb 不檢查字元集，這裡只要能掛、能拿掉；行為由 tests/integration 的真 WordPress 測）。
+    // 掛上去的記在 ps080_hooked（拿掉就不見），最後一次掛的留在 ps080_last_hook，測試用來看它認哪些表。
+    function add_filter($hook, $callback, $priority = 10, $accepted = 1) { $GLOBALS['ps080_hooked'][$hook] = $GLOBALS['ps080_last_hook'][$hook] = $callback; return true; }
+    function remove_filter($hook, $callback, $priority = 10) { if (($GLOBALS['ps080_hooked'][$hook] ?? null) === $callback) { unset($GLOBALS['ps080_hooked'][$hook]); } return true; }
     function wp_salt($scheme = 'auth') { return 'ps080-salt-' . $GLOBALS['ps080_salt'] . '-' . $scheme; }
     function __($text, $domain = null) { return $text; }
     function esc_html__($text, $domain = null) { return $text; }
@@ -287,6 +291,18 @@ namespace {
         public string $placeholder = '';
         /** 產品送進 query() 的原始語句（濾鏡之前）；queries 記的是濾鏡之後、資料庫收到的語句。 */
         public array $sent = [];
+        /**
+         * 照真的 wpdb 模擬斷線（2006）：命中的那一句送出前連線已經斷了，wpdb 自己接回、把同一句再送一次。
+         * 資料庫把舊連線沒提交的列收回，連線變數清空，autocommit 回到 1。只發生一次。
+         */
+        public ?string $reconnectAt = null;
+        /** 斷線到接回之間，別的連線做的事（收到這個替身）。 */
+        public ?Closure $whileAway = null;
+        /** 讀取的那一句失敗（資料列、建表語句、主鍵、資料表清單）：真的 wpdb 回空的結果，last_error 有內容。 */
+        public ?string $failSelect = null;
+        private array $session = [];
+        /** autocommit=0 時最後一次提交的樣子；autocommit=1 時是 null。 */
+        private ?array $committed = null;
 
         public function __construct()
         {
@@ -296,6 +312,31 @@ namespace {
         public function newRequest(): void
         {
             $this->placeholder = '{' . bin2hex(random_bytes(32)) . '}';
+        }
+
+        private function reconnect(string $sql): void
+        {
+            if ($this->reconnectAt === null || !preg_match($this->reconnectAt, $sql)) {
+                return;
+            }
+            $this->reconnectAt = null;
+            $this->tables = $this->committed ?? $this->tables;
+            $this->committed = null;
+            $this->session = [];
+            if ($this->whileAway !== null) {
+                ($this->whileAway)($this);
+            }
+        }
+
+        private function readFails(string $sql, string $table = ''): bool
+        {
+            $this->reconnect($sql);
+            $this->last_error = '';
+            if ($this->failSelect === null || !preg_match($this->failSelect, $sql)) {
+                return false;
+            }
+            $this->last_error = "Table './shop/{$table}' is marked as crashed and should be repaired";
+            return true;
         }
 
         public function placeholder_escape() { return $this->placeholder; }
@@ -321,6 +362,9 @@ namespace {
             }
             if (str_contains($sql, '@@SESSION.character_set_results')) {
                 return $this->charsetResults;
+            }
+            if (preg_match('/^SELECT @(\w+)$/', $sql, $m)) {
+                return $this->session[$m[1]] ?? null;
             }
             // 還原前讀各 options 表裡的簽章金鑰（換表後要放回去）。
             // 表名照反引號內原樣認（含結尾換行），才看得到產品有沒有去讀名稱不合格的表。
@@ -373,6 +417,9 @@ namespace {
         {
             $sql = $this->remove_placeholder_escape((string)$sql);
             if (preg_match('/SHOW CREATE TABLE `([A-Za-z0-9_]+)`/', (string)$sql, $m)) {
+                if ($this->readFails($sql, $m[1])) {
+                    return null;
+                }
                 if (isset($this->schemas[$m[1]])) {
                     return [$m[1], $this->schemas[$m[1]]];
                 }
@@ -390,6 +437,9 @@ namespace {
         {
             $sql = $this->remove_placeholder_escape((string)$sql);
             if (preg_match("/SHOW TABLES LIKE '((?:[^'\\\\]|\\\\.)*)'/", (string)$sql, $m)) {
+                if ($this->readFails($sql)) {
+                    return [];
+                }
                 // prepare() 用 addslashes 包值；先還原，再照 LIKE 規則（\_ 是字面底線、% 任意、_ 單字元）轉成 regex。
                 $like = stripslashes($m[1]);
                 $regex = '/^' . preg_replace_callback('/\\\\(.)|%|_|[^%_\\\\]+/s', static function ($t) {
@@ -409,9 +459,15 @@ namespace {
             $sql = $this->remove_placeholder_escape((string)$sql);
             if (preg_match('/^SELECT \* FROM `([A-Za-z0-9_]+)`(?: ORDER BY (.+?))? LIMIT (\d+) OFFSET (\d+)$/s', $sql, $m)) {
                 $this->selects[] = $sql;
+                if ($this->readFails($sql, $m[1])) {
+                    return [];
+                }
                 return array_slice($this->tables[$m[1]] ?? [], (int)$m[4], (int)$m[3]);
             }
             if (preg_match("/^SHOW KEYS FROM `([A-Za-z0-9_]+)` WHERE Key_name = 'PRIMARY'/", $sql, $m)) {
+                if ($this->readFails($sql, $m[1])) {
+                    return [];
+                }
                 $cols = $this->pk[$m[1]] ?? (array_key_exists($m[1], $this->tables) ? ['id'] : []);
                 $out = [];
                 foreach (array_values($cols) as $i => $col) {
@@ -452,6 +508,19 @@ namespace {
                 $this->last_error = "ERROR 1062 (23000): Duplicate entry 'alice@example.com' for key 'wp_secret_internal_table.PRIMARY' near 0912-345-678 4111 1111 1111 1111";
                 return false;
             }
+            $this->reconnect($sql);
+            if (preg_match("/^SET @(\w+) = '([^']*)'$/", $sql, $m)) {
+                $this->session[$m[1]] = $m[2];
+                return 0;
+            }
+            if ($sql === 'SET autocommit=0' || ($sql === 'COMMIT' && $this->committed !== null)) {
+                $this->committed = $this->tables;
+                return 0;
+            }
+            if ($sql === 'SET autocommit=1') {
+                $this->committed = null;
+                return 0;
+            }
             if (preg_match('/^CREATE TABLE `([A-Za-z0-9_]+)`/', $sql, $m)) {
                 if (array_key_exists($m[1], $this->tables)) {
                     $this->last_error = "Table '{$m[1]}' already exists";
@@ -459,6 +528,9 @@ namespace {
                 }
                 $this->tables[$m[1]] = [];
                 $this->schemas[$m[1]] = $sql;
+                if ($this->committed !== null) {
+                    $this->committed = $this->tables; // 建表會把這之前的列一起提交。
+                }
                 return true;
             }
             if (preg_match('/^INSERT INTO `([A-Za-z0-9_]+)` \(([^)]*)\) VALUES \((.*)\)$/s', $sql, $m)) {
@@ -2195,10 +2267,150 @@ namespace {
             && !str_contains((string)$res->get_error_message(), 'alice@example.com');
     });
     $w->failPattern = null;
+    // 連線斷掉時 wpdb 會自己接回、把同一句再送一次：沒提交的列已經不見，之後每一句卻都成功。
+    foreach ([
+        'S17j 寫暫存表途中斷線又自動接回（前一列沒提交、已經不見）' => '/^INSERT INTO `wp_ysrt_[a-f0-9]{8}_1` .*\'a2\'/s',
+        'S17k 斷線發生在提交那一句（新連線上的 COMMIT 照樣回成功）' => '/^COMMIT$/',
+        'S17l 斷線發生在最後一列' => '/^INSERT INTO `wp_ysrt_[a-f0-9]{8}_4`/',
+    ] as $label => $at) {
+        $w->tables = $live;
+        $w->reconnectAt = $at;
+        ps080_check($label . ' → 不換表：原表全部不動、暫存表刪光，訊息說連線中斷、請再還原一次', function () use ($s, $dump, $live, $w) {
+            $r = ps080_restore($s['host'], $dump);
+            return $w->reconnectAt === null && !$r['ok'] && $w->tables === $live && $w->stagingTables() === []
+                && str_contains($r['error'], '連線') && str_contains($r['error'], '原本的資料表沒有變動');
+        });
+        $w->reconnectAt = null;
+    }
+    $w->tables = $live;
+    ps080_check('S17m 沒有斷線 → 照常還原（同一份備份）', function () use ($s, $dump, $w) {
+        $r = ps080_restore($s['host'], $dump);
+        return $r['ok'] && count($w->tables['wp_a'] ?? []) === 2 && $w->stagingTables() === [];
+    });
+    $w->tables = $live;
+    $w->failSelect = '/^SELECT \* FROM `wp_b`/';
+    ps080_check('S17n 下載時有一張表的資料列讀不出來 → 停止輸出、檔尾沒有簽章，還原不會收這份少了列的備份', function () use ($s, $live, $w) {
+        $h = fopen('php://memory', 'w+b');
+        $stopped = false;
+        try {
+            (new SqlBackupManager())->streamTo($h);
+        } catch (RuntimeException $e) {
+            $stopped = !str_contains($e->getMessage(), 'crashed');
+        }
+        rewind($h);
+        $partial = (string)stream_get_contents($h);
+        fclose($h);
+        $w->failSelect = null;
+        $r = ps080_restore($s['host'], $partial);
+        return $stopped && !str_contains($partial, '-- ys-cwci-sig:') && !$r['ok'] && $w->tables === $live;
+    });
+    $w->failSelect = null;
+    /** 下載一次：停下來的訊息（沒停是空字串）、輸出的內容、寫進錯誤紀錄的每一列（種類＋句子）。 */
+    $stream = static function () use ($w): array {
+        $w->inserted = [];
+        $h = fopen('php://memory', 'w+b');
+        $error = '';
+        try {
+            (new SqlBackupManager())->streamTo($h);
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+        rewind($h);
+        $sql = (string)stream_get_contents($h);
+        fclose($h);
+        return ['error' => $error, 'sql' => $sql, 'signed' => str_contains($sql, '-- ys-cwci-sig:'),
+            'log' => array_map(static fn (array $row): string => $row['entity'] . '：' . $row['message'], $w->inserted['wp_ys_wc_migration_errors'] ?? [])];
+    };
+    foreach (['建表語句' => '/^SHOW CREATE TABLE `wp_b`/', '主鍵' => '/^SHOW KEYS FROM `wp_b`/', '資料列' => '/^SELECT \* FROM `wp_b`/'] as $what => $at) {
+        $w->tables = $live;
+        $w->failSelect = $at;
+        ps080_check("S17p 下載時讀不出一張表的{$what} → 停止、不簽章，還原不收；錯誤紀錄寫哪一張表，不寫資料庫原文", function () use ($s, $live, $w, $stream) {
+            $d = $stream();
+            $w->failSelect = null;
+            $r = ps080_restore($s['host'], $d['sql']);
+            return $d['error'] !== '' && !str_contains($d['error'], 'crashed') && !$d['signed'] && !$r['ok'] && $w->tables === $live
+                && $d['log'] === ['backup_download：' . SqlBackupManager::LOG_DUMP_READ . '資料表：wp_b'];
+        });
+        $w->failSelect = null;
+    }
+    ps080_check('S17q 資料庫沒有回報錯誤、但拿不到建表語句 → 一樣停止，不跳過那張表', function () use ($live, $w, $stream) {
+        $w->tables = $live;
+        $kept = $w->schemas;
+        $w->schemas['wp_b'] = '';
+        $d = $stream();
+        $w->schemas = $kept;
+        return $d['error'] !== '' && !$d['signed'] && count($d['log']) === 1 && str_contains($d['log'][0], '資料表：wp_b');
+    });
+    ps080_check('S17r 檢視表照舊跳過，不擋下載', function () use ($live, $w, $stream) {
+        $w->tables = $live + ['wp_view' => []];
+        $w->schemas['wp_view'] = 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `wp_view` AS select `wp_a`.`id` AS `id` from `wp_a`';
+        $d = $stream();
+        unset($w->schemas['wp_view']);
+        return $d['error'] === '' && $d['signed'] && !str_contains($d['sql'], 'wp_view') && str_contains($d['sql'], '-- Table wp_pair') && $d['log'] === [];
+    });
+    $w->tables = $live;
+    $w->failSelect = '/^SHOW TABLES LIKE /';
+    ps080_check('S17s 讀不出資料表清單 → 下載前就停、一個字都不輸出；還原也停，原表不動、鎖有放掉；訊息是白話', function () use ($s, $dump, $live, $w, $stream) {
+        $before = '';
+        try {
+            (new SqlBackupManager())->assertDumpable();
+        } catch (RuntimeException $e) {
+            $before = $e->getMessage();
+        }
+        $d = $stream();
+        $r = ps080_restore($s['host'], $dump);
+        return $before !== '' && !str_contains($before, 'crashed') && $d['error'] !== '' && $d['sql'] === ''
+            && !$r['ok'] && !str_contains($r['error'], 'crashed') && $w->tables === $live
+            && !array_key_exists('ys_cwci_backup_restore_lock', $GLOBALS['ps080_options']);
+    });
+    $w->failSelect = null;
+    // 下載途中斷線又自動接回：快照不在了，LIMIT／OFFSET 接著讀會漏掉一直都在的列。
+    $many = $live;
+    $many['wp_a'] = array_map(static fn (int $i): array => ['id' => $i, 'v' => "a{$i}"], range(1, 450));
+    $lost = static function (Ps080Wpdb $db): void { array_shift($db->tables['wp_a']); };
+    foreach ([
+        '讀第二批資料列，那段時間有人刪了第一列' => '/^SELECT \* FROM `wp_a` .* OFFSET 300$/',
+        '讀後面一張表的建表語句' => '/^SHOW CREATE TABLE `wp_nopk`/',
+        '讀最後一張表的資料列' => '/^SELECT \* FROM `wp_pair`/',
+    ] as $when => $at) {
+        $w->tables = $many;
+        $w->reconnectAt = $at;
+        $w->whileAway = $lost;
+        ps080_check("S17t 下載途中斷線又自動接回（{$when}）→ 停止、不簽章，錯誤紀錄寫連線中斷", function () use ($w, $stream) {
+            $d = $stream();
+            return $w->reconnectAt === null && str_contains($d['error'], '連線') && !$d['signed']
+                && $d['log'] === ['backup_download：' . SqlBackupManager::LOG_DUMP_RECONNECTED];
+        });
+        $w->reconnectAt = $w->whileAway = null;
+    }
+    ps080_check('S17u 沒有斷線 → 450 列分兩批都在、有簽章，錯誤紀錄沒有多寫', function () use ($many, $w, $stream) {
+        $w->tables = $many;
+        $d = $stream();
+        return $d['error'] === '' && $d['signed'] && substr_count($d['sql'], 'INSERT INTO `wp_a`') === 450 && $d['log'] === [];
+    });
+    foreach (['成功' => null, '寫暫存表失敗' => '/^INSERT INTO `wp_ysrt_[a-f0-9]{8}_2`/', '換表失敗' => '/^RENAME TABLE/'] as $case => $fail) {
+        $w->tables = $live;
+        $w->failPattern = $fail;
+        ps080_check("S17o 還原{$case} → 字元集的篩選有掛過、結束就拿掉，而且只認這次的暫存表（線上的表、別次的暫存表照 WordPress 的檢查）", function () use ($s, $dump, $fail, $w) {
+            unset($GLOBALS['ps080_hooked']['pre_get_table_charset'], $GLOBALS['ps080_last_hook']['pre_get_table_charset']);
+            $r = ps080_restore($s['host'], $dump);
+            $hook = $GLOBALS['ps080_last_hook']['pre_get_table_charset'] ?? null;
+            $own = '';
+            foreach ($w->queries as $q) {
+                if (preg_match('/^CREATE TABLE `(wp_ysrt_[a-f0-9]{8}_1)`/', $q, $m)) {
+                    $own = $m[1];
+                }
+            }
+            return $r['ok'] === ($fail === null) && is_callable($hook) && $own !== '' && !isset($GLOBALS['ps080_hooked']['pre_get_table_charset'])
+                && $hook(null, $own) === 'binary' && $hook(null, 'wp_a') === null && $hook(null, 'wp_ysrt_deadbeef_1') === null
+                && $hook('utf8mb4', 'wp_b') === 'utf8mb4';
+        });
+    }
+    $w->failPattern = null;
     });
 
     // ════════════════════════════════════════════════════════════════════
-    // S18 還原邊讀邊切，記憶體不跟檔案大小成正比
+    // S18還原邊讀邊切，記憶體不跟檔案大小成正比
     // ════════════════════════════════════════════════════════════════════
     ps080_section('S18', function () use (&$ps080Base) {
     ps080_reset_world();
@@ -3241,14 +3453,23 @@ namespace {
         return !str_contains($all, '外掛私有目錄') && !str_contains($all, '本地保留') && !str_contains($all, 'uploads/ys-cart-wc-import/backups')
             && str_contains($readme, 'YS_CWCI_PRIVATE_DIR') && str_contains($readme, '24 小時') && str_contains($doc, '24 小時');
     });
-    ps080_check('S13d 版本 0.9.0（主檔標頭與常數一致），CHANGELOG 的 [0.9.0] 寫 2026-12-25；0.8.0 與 0.7.17 沒有單獨發，內容併進 0.9.0（沒有自己的版本標題）', function () use ($main, $changelog) {
+    ps080_check('S13d 版本 0.9.0 起（主檔標頭與常數一致），CHANGELOG 的 [0.9.0] 寫 2026-12-25；0.8.0 與 0.7.17 沒有單獨發，內容併進 0.9.0（沒有自己的版本標題）', function () use ($main, $changelog) {
         preg_match('/Version:\s*([0-9.]+)/', $main, $vh);
         preg_match("/YS_CWCI_VERSION', '([0-9.]+)'/", $main, $vc);
         $own = (string)strstr((string)strstr($changelog, '## [0.9.0] - 2026-12-25'), '## [0.7.16]', true);
-        return ($vh[1] ?? '') === '0.9.0' && ($vc[1] ?? '') === '0.9.0'
+        return ($vh[1] ?? '') === ($vc[1] ?? '') && version_compare($vh[1] ?? '0', '0.9.0', '>=')
             && !str_contains($changelog, '## [0.8.0]') && !str_contains($changelog, '## [0.7.17]')
             && str_contains($own, '0.8.0 and 0.7.17 were never released') && str_contains($own, '### From 0.8.0')
             && str_contains($own, 'Hub Client 2.0.7');
+    });
+    ps080_check('S13f 版本 0.9.1（主檔標頭與常數一致）；CHANGELOG 的 [0.9.1] 在 [0.9.0] 上面，寫匯入順序與 Hub Client 2.0.12', function () use ($main, $changelog) {
+        preg_match('/Version:\s*([0-9.]+)/', $main, $vh);
+        preg_match("/YS_CWCI_VERSION', '([0-9.]+)'/", $main, $vc);
+        $at = strpos($changelog, '## [0.9.1]');
+        $own = $at === false ? '' : (string)strstr(substr($changelog, $at), '## [0.9.0]', true);
+        return ($vh[1] ?? '') === '0.9.1' && ($vc[1] ?? '') === '0.9.1'
+            && $at !== false && $at < (int)strpos($changelog, '## [0.9.0]')
+            && str_contains($own, '會員 → 商品 → 用外掛補商品設定的先補好 → 訂單') && str_contains($own, 'Hub Client 2.0.12');
     });
     ps080_check('S13e 新的儲存路由都有權限檢查；備份下載與還原用 databaseAdmin（GET 也要 nonce）', function () use ($rest) {
         return (bool)preg_match("#'/backups/download'[\\s\\S]{0,200}'databaseAdmin'#", $rest)

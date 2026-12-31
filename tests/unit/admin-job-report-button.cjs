@@ -12,13 +12,13 @@ function slice(start, end) {
     assert.ok(last > first, 'source end exists');
     return source.slice(first, last);
 }
-const actual = 'const restUrl = "https://site.invalid/wp-json/x"; const jobs = { innerHTML: "" }; const renderEmptyJobs = () => { jobs.innerHTML = "EMPTY"; };\n'
+const actual = 'const restUrl = "https://site.invalid/wp-json/x"; const jobs = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] }; const renderEmptyJobs = () => { jobs.innerHTML = "EMPTY"; };\n'
     + 'const window = { ysCwciAdmin: { nonce: "n" } };\n'
     + slice('    const entityLabels =', '    /* 客戶、訂單匯出')
     + slice('    const typeLabels =', '    const setStatus =')
     + slice('    const isTerminal =', '    const formatBytes =')
     + slice('    const progressOf =', '    const renderCapabilities =')
-    + slice('    const renderJobs =', '    const loadJobs =')
+    + slice('    let renderedJobs =', '    const loadJobs =')
     + 'globalThis.subject = { renderJobs, jobs };';
 let pass = 0, fail = 0;
 function check(ok, label) { ok ? pass++ : fail++; process.stdout.write(`${ok ? 'PASS' : 'FAIL'} ${label}\n`); }

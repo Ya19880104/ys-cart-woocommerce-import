@@ -15,13 +15,17 @@ defined('ABSPATH') || exit;
  * 規則（國家是台灣才做，新站已有鄉鎮市區的不動）：
  * 1. state 是 22 縣市之一（「臺」換成「台」、去掉後面的英文），city 是那個縣市底下的鄉鎮市區
  *    → city＝縣市、district＝鄉鎮市區、state 清空（direct）。
- * 2. state 和 city 是同一個縣市 → city＝縣市、state 清空、district 留空（same_county）。
+ * 2. state 和 city 是同一個縣市 → city＝縣市、state 清空；地址開頭是這個縣市底下的鄉鎮市區就填進 district、地址原文不動
+ *    （town_from_address），比不到 district 留空（same_county，原因 district_missing）。
  * 3. state、city 都空白：地址開頭是「縣市＋那個縣市底下的鄉鎮市區」，後面還有路名，就拆出來（split_from_address），
  *    地址只留後面那段；拆不出來的不動（address_not_split）。
  * 4. 其他一律不動（left_as_is）；原因碼只寫是哪一種，不寫地址內容。
  * 這四條不轉的，再看四種寫法：兩欄寫反、city 寫「縣市＋鄉鎮市區」、state 寫「縣市＋鄉鎮市區」、地址開頭是「縣市＋鄉鎮市區」
  * 而兩欄說的是同一個（shapes()）；要只有一種解法，郵遞區號有填要對得上，地址只有最後一種拿掉開頭那段。
- * 縣市、鄉鎮市區都照核心清單的寫法放。
+ * 5. 四種寫法也對不上、state 是縣市而 city 空白：city＝縣市、state 清空；地址開頭是這個縣市底下的鄉鎮市區就填進 district、
+ *    地址原文不動（town_from_address），比不到 district 留空（county_only，原因 district_missing）。
+ *    鄉鎮市區讀不到就留空，不拿縣市補；呼叫端把 county_only 列進報告。
+ * 縣市、鄉鎮市區都照核心清單的寫法放；縣市或鄉鎮後面的英文（有沒有半形、全形括號都一樣）不算。
  */
 final class YSCwciTaiwanAddress
 {
@@ -31,7 +35,7 @@ final class YSCwciTaiwanAddress
     public const COUNTY_COUNT = 22;
 
     /** 轉了（寫進新站欄位）的代碼。 */
-    public const CONVERTED = ['direct', 'same_county', 'split_from_address', 'state_city_swapped', 'county_town_in_city', 'county_town_in_state'];
+    public const CONVERTED = ['direct', 'same_county', 'split_from_address', 'state_city_swapped', 'county_town_in_city', 'county_town_in_state', 'town_from_address', 'county_only'];
 
     /** @var array{list: ?array<string, list<string>>, zips: ?array<string, array<string, string>>, code: string}|null 這次請求讀過的核心清單 */
     private static ?array $core = null;
@@ -134,12 +138,44 @@ final class YSCwciTaiwanAddress
      */
     public static function normalize(array $address, bool $taiwan, ?array $list, ?array $zips = null): array
     {
-        $result = self::rules($address, $taiwan, $list);
+        $result = self::rules($address, $taiwan, $list, $zips);
         if ($list === null || !in_array($result['code'], ['left_as_is', 'address_not_split'], true) || $result['reason'] === 'district_present') {
             return $result;
         }
+        $shaped = self::shapes($address, $list, $zips);
+        if ($shaped !== null) {
+            return $shaped;
+        }
+        $county = $result['reason'] === 'city_missing' ? self::county(self::text($address['state'] ?? ''), $list) : null;
 
-        return self::shapes($address, $list, $zips) ?? $result;
+        return $county !== null ? self::countyOnly($address, $county, $list[$county], $zips) : $result;
+    }
+
+    /**
+     * 只讀得到縣市（state、city 是同一個縣市，或 state 是縣市、city 空白而四種寫法都對不上）：city＝縣市、state 清空。
+     * 地址開頭是這個縣市底下的鄉鎮市區、後面還有字（郵遞區號有填要是那個鄉鎮市區的）就把它填進 district，
+     * 地址原文不動（town_from_address）；比不到就 district 留空（$code，原因 district_missing）。鄉鎮市區不拿縣市補。
+     *
+     * @param array<string, mixed>                      $address
+     * @param list<string>                              $towns
+     * @param array<string, array<string, string>>|null $zips
+     * @return array{address: array<string, mixed>, code: string, reason: string}
+     */
+    private static function countyOnly(array $address, string $county, array $towns, ?array $zips, string $code = 'county_only'): array
+    {
+        $street = str_replace('臺', '台', self::text($address['address'] ?? ''));
+        usort($towns, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+        foreach ($towns as $town) {
+            if (!str_starts_with($street, $town)) {
+                continue;
+            }
+            if (self::text(substr($street, strlen($town))) !== '' && self::postcodeFits($address['postcode'] ?? '', $zips[$county][$town] ?? null)) {
+                return ['address' => ['state' => '', 'city' => $county, 'district' => $town] + $address, 'code' => 'town_from_address', 'reason' => ''];
+            }
+            break;
+        }
+
+        return ['address' => ['state' => '', 'city' => $county, 'district' => ''] + $address, 'code' => $code, 'reason' => 'district_missing'];
     }
 
     /**
@@ -149,7 +185,7 @@ final class YSCwciTaiwanAddress
      * @param array<string, list<string>>|null  $list
      * @return array{address: array<string, mixed>, code: string, reason: string}
      */
-    private static function rules(array $address, bool $taiwan, ?array $list): array
+    private static function rules(array $address, bool $taiwan, ?array $list, ?array $zips = null): array
     {
         $out = static fn (string $code, string $reason = '', ?array $changed = null): array
             => ['address' => $changed ?? $address, 'code' => $code, 'reason' => $reason];
@@ -177,7 +213,7 @@ final class YSCwciTaiwanAddress
                 return $out('left_as_is', 'city_missing');
             }
             if (self::county($city, $list) === $county) {
-                return $out('same_county', '', ['state' => '', 'city' => $county, 'district' => ''] + $address);
+                return self::countyOnly($address, $county, $list[$county], $zips, 'same_county');
             }
             $town = self::town(self::name($city), $list[$county]);
             if ($town === null) {
@@ -360,10 +396,10 @@ final class YSCwciTaiwanAddress
         return preg_match('/^[0-9]{3}(?:[0-9]{2}|[0-9]{3})?\z/', $digits) === 1 && substr($digits, 0, 3) === $zip;
     }
 
-    /** 比對用的名稱（name()），再去掉中間的空白（含全形空白）。 */
+    /** 比對用的名稱（name()），再去掉中間的空白（含全形空白）與半形、全形括號（「縣市（鄉鎮市區）」當「縣市鄉鎮市區」）。 */
     private static function squeeze(string $value): string
     {
-        return (string)preg_replace('/[\s\x{3000}]+/u', '', self::name($value));
+        return (string)preg_replace('/[\s\x{3000}()（）]+/u', '', self::name($value));
     }
 
     /** 一組地址的欄位（帳單或收件；會員、訂單的欄位名是前綴＋這些）。 */
@@ -447,11 +483,16 @@ final class YSCwciTaiwanAddress
         return $name !== '' && in_array($name, $towns, true) ? $name : null;
     }
 
-    /** 比對用的名稱：去頭尾空白、「臺」換「台」、去掉後面的英文（例「臺中市 Taichung City」→「台中市」）。 */
+    /**
+     * 比對用的名稱：去頭尾空白、「臺」換「台」、去掉後面的英文（例「臺中市 Taichung City」→「台中市」）；
+     * 英文包在半形或全形括號裡的也一樣（「台南市 (Tainan City)」「台南市（Tainan City）」→「台南市」）。括號沒關、
+     * 英文後面還有字、括號裡不是英文的都不去掉。
+     */
     private static function name(string $value): string
     {
         $value = str_replace('臺', '台', self::text($value));
-        if (preg_match('/^(\p{Han}+)[\s\x{3000}]*[A-Za-z][A-Za-z .\'\-]*\z/u', $value, $m) === 1) {
+        $english = '[A-Za-z][A-Za-z .\'\-]*';
+        if (preg_match('/^(\p{Han}+)[\s\x{3000}]*(?:' . $english . '|[(（][\s\x{3000}]*' . $english . '[\s\x{3000}]*[)）])\z/u', $value, $m) === 1) {
             return $m[1];
         }
 

@@ -334,7 +334,7 @@ check(str_contains($readme, '訂單的發票區寫「這張是從舊站匯入的
 check(str_contains($readme, '報告寫 `existing:woo_shipping_changed(from 160.00, to 200.00)`') && str_contains($readme, '`existing:would_change_woo_shipping(from 160.00, to 200.00)`')
     && str_contains($changelog, '`existing:woo_shipping_changed(from <old>, to <new>)`'), 'README and CHANGELOG say the renewal shipping follows the old site and how it is reported');
 check(str_contains($readme, '每筆報告寫 `blocked:package_older`') && str_contains($readme, '放行前最後一次跑的一定要是最新匯出的那一份，而且整份跑完')
-    && str_contains($changelog, "creates or\n  adopts no subscription the new site lacks"), 'README and CHANGELOG say an older package creates no subscription');
+    && str_contains((string)preg_replace('/\s+/', ' ', $changelog), 'creates or adopts no subscription the new site lacks'), 'README and CHANGELOG say an older package creates no subscription');
 // The README starts with what not to do once the new site sells; skip mode leaves variations the new site has alone.
 check(str_starts_with(str_replace("\r\n", "\n", $readme), "# YS CART WC 匯入\n\n> 新站開賣之後，不要再用「覆蓋已匯入」匯入商品，否則庫存（含規格庫存）會被改回舊站的數字。\n")
     && str_contains($readme, '已經匯入的商品與規格完全不動') && !str_contains($changelog, 'In skip mode real variations are still written')

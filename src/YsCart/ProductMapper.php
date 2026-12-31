@@ -122,12 +122,15 @@ final class ProductMapper
 
     private static function mapProductFields(array $record, string $ysType): array
     {
-        return [
+        $published = !self::draftOnly($record) && ((string)($record['status'] ?? 'draft')) === 'publish';
+        $fields = [
             'title' => (string)($record['name'] ?? ''),
             'slug' => (string)($record['slug'] ?? ''),
             'type' => $ysType,
             // 組合商品（draftOnly）每次匯入都寫成草稿，舊站上架中的也一樣。
-            'status' => !self::draftOnly($record) && ((string)($record['status'] ?? 'draft')) === 'publish' ? 'publish' : 'draft',
+            // 0.9.1：舊站上架中、目錄可見度「隱藏」（商店與搜尋都不列）的寫成新站的「隱藏」（不列在商店，有連結照樣能買）；
+            // 只在商店、只在搜尋結果的照上架（新站沒有這兩種）。套件沒有可見度（較早的版本匯出）照上架。
+            'status' => $published ? (self::hiddenOnOldSite($record) ? 'hidden' : 'publish') : 'draft',
             'short_description' => (string)($record['short_description'] ?? ''),
             'description' => (string)($record['description'] ?? ''),
             'sku' => (string)($record['sku'] ?? ''),
@@ -145,6 +148,18 @@ final class ProductMapper
             'width' => (float)(($record['width'] ?? '') !== '' ? $record['width'] : 0),
             'height' => (float)(($record['height'] ?? '') !== '' ? $record['height'] : 0),
         ];
+        // 0.9.1：排序（舊站 menu_order，小的在前）→ 新站 sort_order（精選排序由小到大），最小 0；套件沒有這一欄就不送、新站的不動。
+        if (array_key_exists('menu_order', $record)) {
+            $fields['sort_order'] = max(0, is_numeric($record['menu_order']) ? (int)$record['menu_order'] : 0);
+        }
+
+        return $fields;
+    }
+
+    /** 舊站的目錄可見度是「隱藏」（catalog_visibility = hidden）。 */
+    public static function hiddenOnOldSite(array $record): bool
+    {
+        return ($record['catalog_visibility'] ?? null) === 'hidden';
     }
 
     public static function mapVariant(array $record): array

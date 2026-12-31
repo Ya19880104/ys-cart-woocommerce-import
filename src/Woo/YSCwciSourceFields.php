@@ -169,6 +169,49 @@ final class YSCwciSourceFields
         return $store['id'] !== '' ? $store : null;
     }
 
+    /**
+     * 希望配達時段的三個 meta：結帳欄位外掛存顧客選的字的兩個名稱（「13時前」「14~18時」「不指定」），
+     * 與黑貓外掛寫進託運單的代碼（_wpbr_tcat_delivery_time：01、02、04）。照順序輸出。
+     */
+    public const DELIVERY_TIME_KEYS = ['可收貨時間', '可收貨時間限宅配運送', '_wpbr_tcat_delivery_time'];
+
+    /**
+     * 是不是 Woo 訂閱的續約單：訂單有 _subscription_renewal（值是訂閱編號）。空白、0、不是文字或數字的不算。
+     *
+     * @param callable(string): mixed $meta
+     */
+    public static function isRenewal(callable $meta): bool
+    {
+        $value = $meta('_subscription_renewal');
+        if (!is_string($value) && !is_int($value)) {
+            return false;
+        }
+        $value = trim((string)$value);
+
+        return $value !== '' && $value !== '0';
+    }
+
+    /**
+     * 訂單或訂閱自己的希望配達時段欄位，照實帶（原字串，不換代碼；換代碼在匯入端，見 YSCwciDeliveryTime）。
+     * 數字轉成字串；空白、不是文字或數字的略過；三個都沒有回 null。
+     *
+     * @param callable(string): mixed $meta
+     * @return array<string, string>|null
+     */
+    public static function deliveryTime(callable $meta): ?array
+    {
+        $out = [];
+        foreach (self::DELIVERY_TIME_KEYS as $key) {
+            $value = $meta($key);
+            $value = is_string($value) || is_int($value) ? (string)$value : '';
+            if (trim($value) !== '') {
+                $out[$key] = $value;
+            }
+        }
+
+        return $out === [] ? null : $out;
+    }
+
     /** Woo 訂單來源（Order Attribution）要帶的兩個 meta：匯出鍵 => meta key。 */
     public const ATTRIBUTION_KEYS = ['utm_source' => '_wc_order_attribution_utm_source', 'utm_campaign' => '_wc_order_attribution_utm_campaign'];
 

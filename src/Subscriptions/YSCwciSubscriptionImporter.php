@@ -11,6 +11,7 @@ use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Database\MapRepository;
 use YangSheep\YsCartWooImport\Database\YSCwciFieldReport;
 use YangSheep\YsCartWooImport\Packages\PackageReader;
+use YangSheep\YsCartWooImport\YsCart\YSCwciDeliveryTime;
 use YangSheep\YsCartWooImport\YsCart\YSCwciInvoiceImport;
 use YangSheep\YsCartWooImport\YsCart\YSCwciLineOptions;
 use YangSheep\YsCartWooImport\YsCart\YSCwciPlainName;
@@ -478,7 +479,12 @@ final class YSCwciSubscriptionImporter
         }
         $bind = $this->bindFulfillment($ysId, $ref, $record, $shippingMap, $this->mappedItem($mapped), false);
         $fixed = $this->fixShipping($ysId, $ref, $record, null);
-        $written = $this->remember($maps, $jobId, $fingerprint, $sourceId, $ysId, $mapped, $record, $refs, $ref, $gate, $bind, $fixed);
+        // 0.9.1 希望配達時段：剛建立的直接寫這筆自己的；認領來的照讀回的比（新站已有不同的值就保留）。
+        $delivery = $this->deliveryTime($ysId, $record, null, false, $result === 'created');
+        // 0.9.1 訂閱自己的顧客備註：建好、進了閘門才寫（不在 create() 帶）。
+        $note = $this->customerNote($sourceId, $ysId, $record, null, true);
+        $written = $this->remember($maps, $jobId, $fingerprint, $sourceId, $ysId, $mapped, $record, $refs, $ref, $gate, $bind, $fixed,
+            array_filter([YSCwciDeliveryTime::EXTRA_KEY => $delivery, YSCwciSubscriptionNote::EXTRA_KEY => $note], static fn (?string $value): bool => $value !== null));
         $summary += ['import_gate' => YSCwciImportGate::HELD, 'import_gate_code' => $gate['code']];
         if (!$written) {
             $summary['next_step'] = sprintf(
@@ -1083,6 +1089,18 @@ final class YSCwciSubscriptionImporter
         if ($this->packageOlder($extra)) {
             // 比上次用的套件早匯出：日期、狀態都可能是舊的，什麼都不動（只檢查時也一樣報）。
             return $this->olderPackage($jobId, $sourceId, $ysId, $extra, $summary);
+        }
+        // 0.9.1：舊站付過的期數有變（新的套件多付了一期）就先記進對應表，不管這一筆在不在閘門；只檢查時不寫，寫不進去下次再寫。
+        $paid = YSCwciImportGate::paidPeriods($record);
+        if (!$this->preview && $paid !== null && YSCwciImportGate::paidPeriods($extra) !== $paid) {
+            $withPaid = array_merge($extra, [YSCwciImportGate::PAID_PERIODS_KEY => $paid]);
+            if ($this->saveMap($maps, (int)($existing->job_id ?? $jobId), $fingerprint, $sourceId, $ysId, $withPaid)) {
+                $extra = $withPaid;
+            }
+        }
+        // 0.9.1：希望配達時段（黑貓外掛）與訂閱備註（核心），不管這一筆在不在閘門；只檢查時不寫，見 rerunExtras()。
+        if (!$this->preview && (YSCwciDeliveryTime::carried($record) || YSCwciSubscriptionNote::carried($record))) {
+            $extra = $this->rerunExtras($maps, $existing, $jobId, $fingerprint, $sourceId, $ysId, $record, $extra);
         }
         // 只檢查（$this->preview）：照正式匯入同一套判斷走，寫入的地方改成報告「會怎麼做」（would_*），核心與對應表都不寫。
         $status = YSCwciSubscriptionMapper::sourceStatus($record);
@@ -1774,10 +1792,14 @@ final class YSCwciSubscriptionImporter
      */
     private function noteTaiwan(array $record, array $input): void
     {
-        $code = YSCwciSubscriptionMapper::recipientPlace($record)['code'];
+        $place = YSCwciSubscriptionMapper::recipientPlace($record);
+        $code = $place['code'];
         $this->fields?->add('tw_recipient_address', $code);
         if ($input['ok'] && !isset($input['fields']['cvs_store_id']) && in_array($code, ['left_as_is', 'address_not_split'], true)) {
             $this->fields?->listId('tw_not_converted_subscription', '#' . (string)($record['source_id'] ?? ''));
+        }
+        if ($input['ok'] && !isset($input['fields']['cvs_store_id']) && $place['reason'] === 'district_missing') {
+            $this->fields?->listId('tw_district_missing_subscription', '#' . (string)($record['source_id'] ?? ''));
         }
     }
 
@@ -1915,7 +1937,7 @@ final class YSCwciSubscriptionImporter
      * @return bool 對應表讀回核對寫進去了
      */
     private function remember(MapRepository $maps, int $jobId, string $fingerprint, string $sourceId, int $ysId, array $mapped, array $record, array $refs,
-        string $ref, array $gate, array $bind, ?array $fixed = null): bool
+        string $ref, array $gate, array $bind, ?array $fixed = null, array $more = []): bool
     {
         $renewals = $this->renewalsWithOrders($maps, $fingerprint, $mapped['renewals']);
 
@@ -1946,8 +1968,83 @@ final class YSCwciSubscriptionImporter
         if ($fixed !== null && $fixed['status'] !== 'core_missing') {
             $extra['renewal_shipping_fixed'] = $this->fixedRecord($fixed);
         }
+        // 0.9.1：舊站付過幾期（核心問最少付款期數時回答，見 YSCwciImportGate::priorPaidPeriods()）；較早的套件沒有就不記。
+        $paid = YSCwciImportGate::paidPeriods($record);
+        if ($paid !== null) {
+            $extra[YSCwciImportGate::PAID_PERIODS_KEY] = $paid;
+        }
+        // 0.9.1：這次匯入寫的希望配達時段代碼、顧客備註的雜湊（再匯一次時判斷新站有沒有改過）。
+        foreach ($more as $key => $value) {
+            $extra[$key] = $value;
+        }
 
         return $this->saveMap($maps, $jobId, $fingerprint, $sourceId, $ysId, $extra);
+    }
+
+    /**
+     * 0.9.1 希望配達時段：寫進黑貓外掛（YSCwciDeliveryTime::apply()，不是核心的訂閱欄位；續約訂單照這一筆）。
+     * 套件沒帶這一欄時不動、不計。$last：對應表記的上次匯入寫的代碼；$fillOnly：只補新站沒有的；$fresh：這次剛建立的。
+     * 回傳之後要記在對應表的代碼（沒有是 null）。
+     *
+     * @param array<string, mixed> $record
+     */
+    private function deliveryTime(int $ysId, array $record, ?string $last, bool $fillOnly, bool $fresh): ?string
+    {
+        if (!YSCwciDeliveryTime::carried($record)) {
+            return $last;
+        }
+        $applied = YSCwciDeliveryTime::apply('subscription', $ysId, YSCwciDeliveryTime::code($record[YSCwciDeliveryTime::RECORD_KEY]), $last, $fillOnly, $fresh);
+        $this->fields?->add('subscription_delivery_time', $applied['result']);
+
+        return $applied['remember'];
+    }
+
+    /**
+     * 0.9.1 訂閱自己的顧客備註：寫進核心（YSCwciSubscriptionNote::apply()）。套件沒帶這一欄時不動、不計。
+     * $last：對應表記的雜湊；$held：還在匯入閘門。超過 500 字的列進報告最後的清單（舊站訂閱編號）。回傳之後要記的雜湊。
+     *
+     * @param array<string, mixed> $record
+     */
+    private function customerNote(string $sourceId, int $ysId, array $record, ?string $last, bool $held): ?string
+    {
+        if (!YSCwciSubscriptionNote::carried($record)) {
+            return $last;
+        }
+        $applied = YSCwciSubscriptionNote::apply($ysId, $record[YSCwciSubscriptionNote::RECORD_KEY], $last, $held);
+        $this->fields?->add('subscription_note', $applied['result']);
+        if ($applied['result'] === 'too_long') {
+            $this->fields?->listId('subscription_note_too_long', '#' . $sourceId);
+        }
+
+        return $applied['remember'];
+    }
+
+    /**
+     * 0.9.1 希望配達時段與顧客備註（已匯入過的訂閱）：還在閘門的跟著舊站（新站改過的不動），已放行的只補新站沒有的；
+     * 在垃圾桶、核心沒有這一列或讀不到的不寫。記的值有變才寫對應表（其他欄位照舊），寫不進去下次再寫。回傳之後用的 extra。
+     *
+     * @param array<string, mixed> $record
+     * @param array<string, mixed> $extra
+     * @return array<string, mixed>
+     */
+    private function rerunExtras(MapRepository $maps, object $existing, int $jobId, string $fingerprint, string $sourceId, int $ysId, array $record, array $extra): array
+    {
+        $state = YSCwciImportGate::gateState($ysId);
+        if ($state !== YSCwciImportGate::GATE_HELD && $state !== YSCwciImportGate::GATE_RELEASED) {
+            return $extra;
+        }
+        $last = YSCwciDeliveryTime::remembered($extra);
+        $remember = $this->deliveryTime($ysId, $record, $last, $state === YSCwciImportGate::GATE_RELEASED, false);
+        $lastNote = is_string($extra[YSCwciSubscriptionNote::EXTRA_KEY] ?? null) ? $extra[YSCwciSubscriptionNote::EXTRA_KEY] : null;
+        $note = $this->customerNote($sourceId, $ysId, $record, $lastNote, $state === YSCwciImportGate::GATE_HELD);
+        $with = array_filter(array_merge($extra, [YSCwciDeliveryTime::EXTRA_KEY => $remember, YSCwciSubscriptionNote::EXTRA_KEY => $note]),
+            static fn (mixed $value, string $key): bool => $value !== null || !in_array($key, [YSCwciDeliveryTime::EXTRA_KEY, YSCwciSubscriptionNote::EXTRA_KEY], true),
+            ARRAY_FILTER_USE_BOTH);
+        if ($with === $extra) {
+            return $extra;
+        }
+
+        return $this->saveMap($maps, (int)($existing->job_id ?? $jobId), $fingerprint, $sourceId, $ysId, $with) ? $with : $extra;
     }
 
     /**

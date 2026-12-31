@@ -185,6 +185,8 @@ namespace YangSheep\YsCartWooImport\Jobs {
     final class JobRunner {
         public static array $result = [];
         public function runNext(int $jobId): array { return self::$result; }
+        public static function holdForCli(int $jobId): void {}
+        public static function releaseCliHold(int $jobId): void {}
     }
 }
 
@@ -195,7 +197,7 @@ namespace {
 
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php',
-        'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
+        'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -752,6 +754,12 @@ namespace {
     check($stopped && str_contains(out(), '美安外掛的版本太舊，請先更新美安外掛，再匯入訂單。 這個工作和套件都留著。') && str_contains(out(), 'job-run 41')
         && !str_contains(out(), 'Batch done') && !str_contains(out(), 'success:'),
         'C17 job-run stops on a too old Meian plugin with the reason and how to go on');
+    // job-run: more batches remain — run the command again; the site schedule takes the job over 10 minutes after the command's last batch.
+    fresh(); JobRunner::$result = ['done' => false, 'status' => 'running', 'processed' => 3, 'success' => 3];
+    $stopped = false;
+    try { (new Command())->job_run(['41'], []); } catch (CliStop) { $stopped = true; }
+    check(!$stopped && str_contains(out(), 'run this command again') && str_contains(out(), '10 minutes after the last batch run by this command')
+        && !str_contains(out(), 'they also run on the site schedule'), 'C18 job-run with more batches left says how they go on');
 
     echo "Subscription release: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

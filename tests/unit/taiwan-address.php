@@ -107,7 +107,6 @@ namespace {
         ['state_not_county', ['state' => 'Taipei', 'city' => '中正區']],
         ['state_missing', ['state' => '', 'city' => '中正區']],
         ['state_missing', ['state' => '', 'city' => '台北市']],
-        ['city_missing', ['state' => '台北市', 'city' => '']],
         ['district_present', ['state' => '台北市', 'city' => '中正區', 'district' => '中正區']],
     ] as $i => [$why, $in]) {
         $r = $n($in);
@@ -120,6 +119,62 @@ namespace {
         'B14 the longest township that fits wins (not one whose name only starts the same)');
     $r = $n(['state' => '', 'city' => '', 'address' => '測甲縣測甲鄉某路 8 號']);
     check($r['code'] === 'split_from_address' && $r['address']['district'] === '測甲鄉' && $r['address']['address'] === '某路 8 號', 'B15 and the shorter one when that is what is written');
+
+    // ── B16～B21 a county with no township; brackets after the county ──
+    $r = $n(['state' => '臺北市', 'city' => '']);
+    check($r['code'] === 'county_only' && $r['reason'] === 'district_missing' && $r['address']['city'] === '台北市' && $r['address']['district'] === ''
+        && $r['address']['state'] === '' && $r['address']['address'] === '某路 1 號' && in_array('county_only', Tw::CONVERTED, true),
+        'B16 county with the township empty: city = county, the township stays empty (never the county), state cleared, listed by its reason');
+    Tw::parse($good, $zipsB);
+    $n = static fn (array $a, bool $tw = true, ?array $l = null): array => Tw::normalize($a + ['district' => '', 'address' => '某路 1 號', 'postcode' => ''], $tw, $l ?? $list, $zipsB);
+    $r = $n(['state' => '台北市', 'city' => '', 'address' => '大安區某路 9 號']);
+    check($r['code'] === 'town_from_address' && $r['address']['city'] === '台北市' && $r['address']['district'] === '大安區' && $r['address']['state'] === ''
+        && $r['address']['address'] === '大安區某路 9 號', 'B16b the township empty, the street starts with one of that county\'s townships: it fills the township, the street is not changed');
+    $r = $n(['state' => '測甲縣', 'city' => '', 'address' => '測甲鄉鎮某路 7 號']);
+    check($r['code'] === 'town_from_address' && $r['address']['district'] === '測甲鄉鎮' && $r['address']['address'] === '測甲鄉鎮某路 7 號', 'B16d the longest township that the street starts with');
+    $r = $n(['state' => '測甲縣', 'city' => '', 'address' => '測甲鄉某路 8 號', 'postcode' => '500']);
+    check($r['code'] === 'town_from_address' && $r['address']['district'] === '測甲鄉', 'B16e the shorter one when that is what is written, with its postcode');
+    $r = $n(['state' => '臺北市', 'city' => '臺北市', 'address' => '大安區某路 3 號']);
+    check($r['code'] === 'town_from_address' && $r['address']['city'] === '台北市' && $r['address']['district'] === '大安區' && $r['address']['state'] === '',
+        'B16f the same county in both columns and the street starting with a township: it fills the township too');
+    $r = $n(['state' => '台北市', 'city' => '台北市', 'address' => '大安區某路 3 號', 'postcode' => '106']);
+    check($r['code'] === 'town_from_address' && $r['address']['district'] === '大安區', 'B16g with the township\'s own postcode it is filled');
+    $r = $n(['state' => '台北市', 'city' => '台北市', 'address' => '大安區某路 3 號', 'postcode' => '100']);
+    check($r['code'] === 'same_county' && $r['reason'] === 'district_missing' && $r['address']['district'] === '' && $r['address']['city'] === '台北市',
+        'B16h the same county in both columns, a postcode of another township: the township stays empty and it is listed');
+    $r = $n(['state' => '測甲縣', 'city' => '', 'address' => '測甲鄉鎮某路 7 號', 'postcode' => '500']);
+    check($r['code'] === 'county_only' && $r['address']['district'] === '', 'B16i the longest township does not fit the postcode: no shorter one is tried, left empty');
+    $r = $n(['state' => '台東縣', 'city' => '', 'address' => '臺東市某路 2 號']);
+    check($r['code'] === 'town_from_address' && $r['address']['district'] === '台東市' && $r['address']['address'] === '臺東市某路 2 號', 'B16j 臺 in the street is read as 台; the street is not changed');
+    foreach ([
+        ['板橋區某路 9 號', ''], ['大安區', ''], ['大安區某路 9 號', '100'], ['某大安區路 9 號', ''],
+    ] as $i => [$street, $zip]) {
+        $r = $n(['state' => '台北市', 'city' => '', 'address' => $street, 'postcode' => $zip]);
+        check($r['code'] === 'county_only' && $r['address']['district'] === '' && $r['address']['address'] === $street && $r['address']['city'] === '台北市',
+            "B16c.{$i} a township of another county, nothing after it, a postcode of another township, or not at the front: the township stays empty");
+    }
+    $r = $n(['state' => '台北市', 'city' => '', 'address' => '台北市大安區某路 9 號']);
+    check($r['code'] === 'split_from_address' && $r['address']['district'] === '大安區' && $r['address']['address'] === '某路 9 號',
+        'B17 the township empty but the street starts with county + township: still split from the street');
+    $r = $n(['state' => '台北市', 'city' => '', 'address' => '新北市板橋區某路 9 號']);
+    check($r['code'] === 'left_as_is' && $r['reason'] === 'shapes_conflict' && $r['address']['state'] === '台北市' && $r['address']['city'] === '',
+        'B18 the township empty and the street names another county: not guessed, left as it is');
+    foreach ([
+        ['臺中市 (Taichung City)', '東勢區'], ['台中市（Taichung City）', '東勢區'], ['台中市 （ Taichung City ）', '東勢區'], ['台中市(Taichung City)', '東勢區 (Dongshi Dist.)'],
+    ] as $i => [$state, $city]) {
+        $r = $n(['state' => $state, 'city' => $city]);
+        check($r['code'] === 'direct' && $r['address']['city'] === '台中市' && $r['address']['district'] === '東勢區' && $r['address']['state'] === '',
+            "B19.{$i} English in half-width or full-width brackets after the county or township is dropped");
+    }
+    $r = $n(['state' => '台中市 (Taichung City)', 'city' => '']);
+    check($r['code'] === 'county_only' && $r['address']['city'] === '台中市' && $r['address']['district'] === '', 'B20 a bracketed county with the township empty: county only');
+    foreach ([['台中市 (Taichung City', '東勢區'], ['台中市 Taichung (City)', '東勢區'], ['台中市（中部）', '東勢區']] as $i => [$state, $city]) {
+        $r = $n(['state' => $state, 'city' => $city]);
+        check($r['code'] === 'left_as_is' && $r['address']['state'] === $state, "B21.{$i} an unclosed bracket, a bracket in the middle, or Chinese in the bracket that is no township: not guessed");
+    }
+    $r = $n(['state' => '台中市（東勢區）', 'city' => '']);
+    check($r['code'] === 'county_town_in_state' && $r['address']['city'] === '台中市' && $r['address']['district'] === '東勢區' && $r['address']['state'] === '',
+        'B22 the township written in brackets after the county goes to the township column');
     $r = Tw::normalize($in + ['district' => '', 'address' => 'x'], true, null);
     check($r['code'] === 'list_unavailable' && $r['address']['state'] === '台北市' && $r['address']['city'] === '中正區', 'B11 no core list: nothing is converted');
     check($n(['state' => '', 'city' => '', 'address' => ''])['code'] === 'empty', 'B12 no address at all');
@@ -156,6 +211,41 @@ namespace {
         && $c['shipping_city'] === '台北市' && $c['shipping_district'] === '中正區' && $c['shipping_address'] === '某路 5 號', 'C5 a member: the same rules for both addresses');
     check(OrderMapper::addressCode($woo('新北市', '板橋區')) === ['code' => 'direct', 'reason' => ''] && OrderMapper::addressCode($woo('台北市', '板橋區'))['code'] === 'left_as_is',
         'C6 the report code of one Woo address');
+    $o = OrderMapper::mapOrder($order($woo('台北市', '')), 1, 1);
+    check($o['billing_city'] === '台北市' && $o['billing_district'] === '' && $o['billing_state'] === ''
+        && $o['shipping_city'] === '台北市' && $o['shipping_district'] === '' && $o['shipping_state'] === ''
+        && OrderMapper::addressCode($woo('台北市', '')) === ['code' => 'county_only', 'reason' => 'district_missing'],
+        'C9 an order whose township is empty: county only on both addresses, the township empty (never the county)');
+    $o = OrderMapper::mapOrder($order($woo('新北市', '板橋區'), $woo('台北市', '', '收件路 2 號')), 1, 1);
+    check($o['shipping_city'] === '台北市' && $o['shipping_district'] === '' && $o['shipping_state'] === '' && $o['billing_district'] === '板橋區',
+        'C10 a shipping address with the county only does not take the billing township');
+    $place = static fn (string $state, string $city, string $street): array => ['first_name' => '小明', 'last_name' => '王', 'country' => 'TW', 'postcode' => '', 'state' => $state, 'city' => $city, 'address_1' => $street, 'address_2' => ''];
+    $o = OrderMapper::mapOrder($order($place('台北市', '台北市', '大安區甲路 1 號'), $place('台北市', '', '中正區乙路 2 號')), 1, 1);
+    check($o['billing_state'] === '' && $o['billing_city'] === '台北市' && $o['billing_district'] === '大安區' && $o['billing_address'] === '大安區甲路 1 號'
+        && $o['shipping_state'] === '' && $o['shipping_city'] === '台北市' && $o['shipping_district'] === '中正區' && $o['shipping_address'] === '中正區乙路 2 號'
+        && OrderMapper::addressCode($place('台北市', '台北市', '大安區甲路 1 號')) === ['code' => 'town_from_address', 'reason' => ''],
+        'C10b county in both billing columns, county only on shipping, both streets starting with a township: each township filled from its own street, the streets unchanged');
+    $o = OrderMapper::mapOrder($order($place('台北市', '台北市', '甲路 1 號'), $place('台北市', '', '乙路 2 號')), 1, 1);
+    check($o['shipping_state'] === '' && $o['shipping_city'] === '台北市' && $o['shipping_district'] === '' && $o['shipping_address'] === '乙路 2 號'
+        && $o['billing_district'] === '' && OrderMapper::addressCode($place('台北市', '台北市', '甲路 1 號')) === ['code' => 'same_county', 'reason' => 'district_missing'],
+        'C10c no township anywhere: both townships stay empty (the billing county is never written into the shipping columns)');
+    $conflict = $order($woo('新北市', '板橋區'), $woo('台北市', '', '新北市中和區收件路 5 號'));
+    $o = OrderMapper::mapOrder($conflict, 1, 1);
+    check($o['shipping_state'] === '台北市' && $o['shipping_city'] === '' && $o['shipping_district'] === '' && $o['shipping_address'] === '新北市中和區收件路 5 號'
+        && OrderMapper::addressCode($woo('台北市', '', '新北市中和區收件路 5 號'))['code'] === 'left_as_is',
+        'C10d a shipping address left as it is (its street names another county): its own county kept, the city and township not taken from the billing address');
+    $legacy = OrderMapper::addressColumns($conflict, false);
+    check($legacy['shipping_state'] === '台北市' && $legacy['shipping_city'] === '板橋區', 'C10e the old layout on request is still what an earlier version wrote');
+    $o = OrderMapper::mapOrder($order($woo('Somewhere', 'Else'), $place('台北市', '', '大安區收件路 9 號')), 1, 1);
+    check($o['shipping_state'] === '' && $o['shipping_city'] === '台北市' && $o['shipping_district'] === '大安區' && $o['billing_state'] === 'Somewhere',
+        'C10f a shipping township filled from its street does not borrow the billing state');
+    $o = OrderMapper::mapOrder($order($woo('Somewhere', 'Else'), $woo('台北市', '', '收件路 9 號')), 1, 1);
+    check($o['shipping_state'] === '' && $o['shipping_city'] === '台北市' && $o['shipping_district'] === '', 'C10g a shipping address with the county only does not borrow the billing state');
+    $o = OrderMapper::mapOrder($order($woo('新北市', '板橋區'), ['district' => '大安區'] + $woo('', '', '收件路 6 號')), 1, 1);
+    check($o['shipping_state'] === '' && $o['shipping_city'] === '' && $o['shipping_district'] === '大安區', 'C10h a shipping address with only a township of its own: no county taken from the billing address');
+    $c = CustomerMapper::mapCustomer(['email' => 'b@example.invalid', 'billing' => $woo('台中市 (Taichung City)', ''), 'shipping' => $woo('台中市（Taichung City）', '東區')], 8);
+    check($c['billing_city'] === '台中市' && $c['billing_district'] === '' && $c['billing_state'] === '' && $c['shipping_city'] === '台中市' && $c['shipping_district'] === '東區',
+        'C11 a member: bracketed county read, the township empty stays empty');
     file_put_contents($core . '/assets/js/ys-ec-tw-zip-data.js', (string)$minified);
     Tw::forget();
     $o = OrderMapper::mapOrder($order($woo('新北市', '板橋區')), 1, 1);

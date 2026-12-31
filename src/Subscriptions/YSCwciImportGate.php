@@ -67,6 +67,11 @@ final class YSCwciImportGate
     public const SHIPPING_ACCEPT_HOW = '看過差額、確定顧客每期照新金額扣款後，放行時加 --accept-shipping-diff，確認會記在匯入對應表。';
     /** 核心放行前問外掛的 filter（核心 3.0.6 起）：( list<array{code,message}> $blockers, int $subscription_id, array $facts )。 */
     public const RELEASE_BLOCKERS_FILTER = 'ys_ec_subscription_import_release_blockers';
+    /** 0.9.1：核心問匯入的訂閱在舊站付過幾期的 filter（核心 3.0.7 起，最少付款期數用）：( mixed $prior（預設 null）, int $subscription_id, object $subscription )。 */
+    public const PRIOR_PERIODS_FILTER = 'ys_ec_subscription_prior_paid_periods';
+    /** 舊站付過幾期：套件訂閱列與對應表 extra 的鍵。 */
+    public const PAID_PERIODS_KEY = 'paid_periods';
+    private const PAID_PERIODS_MAX = 999999;
     /** 核心的固定續約運費（3.0.6 起）。 */
     public const RENEWAL_SHIPPING_CLASS = '\YangSheep\Ecommerce\Services\Subscription\YSSubscriptionRenewalShipping';
     /** 固定續約運費寫好的代碼（同值重送回 unchanged，不寫）。 */
@@ -1087,6 +1092,41 @@ final class YSCwciImportGate
         }
 
         return $message;
+    }
+
+    /**
+     * 0.9.1：回答核心「舊站付過幾期」（PRIOR_PERIODS_FILTER；新站「最少付款期數」用，取消前要付滿幾期）。
+     * 期數是匯出時算好的（首期訂單與續約訂單中狀態是處理中或已完成的筆數），匯入時記在對應表。核心另外算新站自己的
+     * 續約訂單，匯入的舊站訂單不算在裡面，不會重複算。前面已經有答案（別的外掛回的）照原樣交回；本外掛匯入、
+     * 對應表只有一列、記了期數的回那個數；其他（不是本外掛匯入的、較早的套件沒有期數、同一筆兩列對應、讀不到對應表）
+     * 照原樣交回，核心當作沒有舊站期數。較舊的核心不會問。
+     */
+    public static function priorPaidPeriods(mixed $prior, int $subscriptionId = 0, mixed $subscription = null): mixed
+    {
+        unset($subscription);
+        if ($prior !== null || $subscriptionId < 1) {
+            return $prior;
+        }
+        try {
+            $maps = (new MapRepository())->findAllByTarget(YSCwciSubscriptionImporter::ENTITY, YSCwciSubscriptionImporter::TARGET_TYPE, $subscriptionId);
+        } catch (Throwable $e) {
+            unset($e);
+            return $prior;
+        }
+        if (count($maps) !== 1) {
+            return $prior;
+        }
+        $extra = json_decode((string)($maps[0]->extra_json ?? ''), true);
+
+        return is_array($extra) ? self::paidPeriods($extra) : $prior;
+    }
+
+    /** 套件訂閱列或對應表 extra 裡的舊站已付期數：0 到 999999 的整數；沒有或不是就回 null。 */
+    public static function paidPeriods(array $record): ?int
+    {
+        $value = $record[self::PAID_PERIODS_KEY] ?? null;
+
+        return is_int($value) && $value >= 0 && $value <= self::PAID_PERIODS_MAX ? $value : null;
     }
 
     /**

@@ -118,6 +118,12 @@ final class ProductImporter
 
     /** 同一個商品裡名稱重複的屬性或選項，匯出時加了區別。 */
     public const OPTIONS_RENAMED = 'product_options_renamed';
+    /** 0.9.1 報告清單：只在搜尋結果、只在商店顯示的商品；排序是負數的；舊網址代稱；沒有規格在用的選項。 */
+    public const VISIBILITY_SEARCH_ONLY = 'product_visibility_search_only';
+    public const VISIBILITY_CATALOG_ONLY = 'product_visibility_catalog_only';
+    public const SORT_NEGATIVE = 'product_sort_negative';
+    public const OLD_SLUGS = 'product_old_slugs';
+    public const OPTIONS_UNUSED = 'product_options_unused';
 
     /** 較早的套件：全域屬性的名稱與規格的選項還是代稱（重新匯出才對得上）。 */
     public const OLD_PACKAGE_ATTRIBUTES = 'product_attributes_old_package';
@@ -528,6 +534,7 @@ final class ProductImporter
             return 0;
         }
         $this->reportAttributeNames($record);
+        $this->reportCatalogFacts($record);
         $data = ProductMapper::mapProduct($record);
         // 0.9.0：分類（套件有帶才送；較早的套件沒有這個鍵，新站的分類不動）。
         if (is_array($record['category_ids'] ?? null)) {
@@ -584,9 +591,68 @@ final class ProductImporter
                 unset($e);
                 $this->fields?->add(YSCwciFieldGuard::PRODUCT, 'record_failed');
             }
+            if (ProductMapper::hiddenOnOldSite($record) && ($send['status'] ?? null) === 'hidden') {
+                $this->fields?->add('product_visibility', 'imported_hidden');
+            }
+        }
+        if ($id > 0) {
+            $this->reportOldSlugs($record, $id, (string)($send['slug'] ?? ''));
         }
 
         return $id;
+    }
+
+    /**
+     * 0.9.1 報告清單（套件有帶這幾欄才有）：舊站上架中、只在搜尋結果或只在商店顯示的商品（新站照上架）；排序是負數的
+     * （新站寫 0）；沒有規格在用、匯出時拿掉的選項（「屬性 選項、選項」，好幾個屬性用「；」隔開）。
+     */
+    private function reportCatalogFacts(array $record): void
+    {
+        $sourceId = is_scalar($record['source_id'] ?? null) ? (string)$record['source_id'] : '';
+        if ((string)($record['status'] ?? '') === 'publish') {
+            $list = match ($record['catalog_visibility'] ?? null) {
+                'search' => self::VISIBILITY_SEARCH_ONLY,
+                'catalog' => self::VISIBILITY_CATALOG_ONLY,
+                default => null,
+            };
+            if ($list !== null) {
+                $this->fields?->listId($list, '商品 ' . $sourceId);
+            }
+        }
+        if (is_numeric($record['menu_order'] ?? null) && (int)$record['menu_order'] < 0) {
+            $this->fields?->listId(self::SORT_NEGATIVE, '商品 ' . $sourceId);
+        }
+        $parts = [];
+        foreach (is_array($record['unused_options'] ?? null) ? $record['unused_options'] : [] as $unused) {
+            $options = is_array($unused) ? array_values(array_filter(array_map(static fn (mixed $o): string => is_scalar($o) ? (string)$o : '', (array)($unused['options'] ?? [])), 'strlen')) : [];
+            if ($options !== [] && is_scalar($unused['name'] ?? null)) {
+                $parts[] = (string)$unused['name'] . ' ' . implode('、', $options);
+            }
+        }
+        if ($parts !== []) {
+            $this->fields?->listId(self::OPTIONS_UNUSED, sprintf('商品 %s：%s', $sourceId, implode('；', $parts)));
+        }
+    }
+
+    /**
+     * 0.9.1：舊站換過網址的商品，每個舊代稱列一項「新站 商品編號：舊代稱 → 現在的代稱」（代稱解碼成看得懂的字）。
+     * 現在的代稱讀新站那一列（核心可能把重複的代稱加了編號，或店家改過）；讀不到用這次送的。舊網址不會自動轉過去。
+     */
+    private function reportOldSlugs(array $record, int $id, string $sent): void
+    {
+        $old = array_values(array_filter(is_array($record['old_slugs'] ?? null) ? $record['old_slugs'] : [], static fn (mixed $s): bool => is_string($s) && $s !== ''));
+        if ($old === []) {
+            return;
+        }
+        try {
+            $now = (string)($this->currentRow('products', $id)['slug'] ?? $sent);
+        } catch (Throwable $e) {
+            unset($e);
+            $now = $sent;
+        }
+        foreach ($old as $slug) {
+            $this->fields?->listId(self::OLD_SLUGS, sprintf('新站 %d：%s → %s', $id, rawurldecode($slug), rawurldecode($now)));
+        }
     }
 
     /**
@@ -606,6 +672,10 @@ final class ProductImporter
         $current = $map === null ? null : $this->currentRow('products', (int)$map->target_id);
         if ($current === null) {
             return [null, []];
+        }
+        if (!array_key_exists('catalog_visibility', $record) && ($current['status'] ?? null) === 'hidden' && ($data['status'] ?? null) === 'publish') {
+            // 套件沒有目錄可見度（較早的版本匯出）：新站是「隱藏」的不改回上架。
+            $data['status'] = 'hidden';
         }
         if (array_key_exists('axes', $data)) {
             $current['axes'] = $this->currentAxes((int)$map->target_id);

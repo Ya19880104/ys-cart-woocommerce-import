@@ -74,6 +74,15 @@ namespace {
     check(($record['coupon_codes'] ?? null) === [] && ($record['attribution'] ?? null) === [], 'E3 an order without codes or attribution exports empty lists');
     $record = (new OrderExporter())->serializeOrder(new AttributionOrder([], [], false));
     check(($record['coupon_codes'] ?? null) === [], 'E4 an order object that cannot list its codes exports an empty list');
+    $record = (new OrderExporter())->serializeOrder(new AttributionOrder([], ['可收貨時間' => '不指定', '可收貨時間限宅配運送' => ' 13時前 ', '_wpbr_tcat_delivery_time' => '01']));
+    check(($record['delivery_time'] ?? null) === ['可收貨時間' => '不指定', '可收貨時間限宅配運送' => ' 13時前 ', '_wpbr_tcat_delivery_time' => '01'],
+        'E5 the export carries the three delivery time fields as they are');
+    $record = (new OrderExporter())->serializeOrder(new AttributionOrder([], ['可收貨時間' => '  ', '_wpbr_tcat_delivery_time' => ['01']]));
+    check(array_key_exists('delivery_time', $record) && $record['delivery_time'] === null, 'E6 blank or non-text fields only: null under the key');
+    $record = (new OrderExporter())->serializeOrder(new AttributionOrder([], ['_subscription_renewal' => '812']));
+    check(($record['subscription_renewal'] ?? null) === true, 'E7 a renewal order of a Woo subscription is exported as a renewal');
+    $record = (new OrderExporter())->serializeOrder(new AttributionOrder([], ['_subscription_renewal' => '', '_subscription_parent' => '812']));
+    check(array_key_exists('subscription_renewal', $record) && $record['subscription_renewal'] === false, 'E8 not a renewal (a first order or an ordinary one): false under the key');
 
     // ── Import side: what is kept ──
     $kept = static fn (array $record): ?array => method_exists(YSCwciMigrationFields::class, 'orderAttribution') ? YSCwciMigrationFields::orderAttribution($record) : null;

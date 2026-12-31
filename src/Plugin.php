@@ -51,6 +51,8 @@ final class Plugin
 
         // 核心放行匯入訂閱前問這個外掛：續約運費和 Woo 原運費不同又沒確認的擋下（後台「放行」也一樣）；舊核心沒有這項檢查就不會呼叫。
         add_filter(YSCwciImportGate::RELEASE_BLOCKERS_FILTER, [YSCwciImportGate::class, 'releaseBlockers'], 10, 3);
+        // 核心（3.0.7 起）問匯入的訂閱在舊站付過幾期（最少付款期數用）；舊核心不會問。
+        add_filter(YSCwciImportGate::PRIOR_PERIODS_FILTER, [YSCwciImportGate::class, 'priorPaidPeriods'], 10, 3);
 
         // 已存卡片搬移只走 WP-CLI（口令不回顯、檔案不進網站目錄）。
         YSCwciTokenCommand::register();

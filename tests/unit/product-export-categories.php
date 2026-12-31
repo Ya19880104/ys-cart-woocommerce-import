@@ -68,6 +68,13 @@ namespace {
         public function get_children(): array { return $this->d['children'] ?? []; }
         public function get_meta(string $key, bool $single = true): string { return (string)($this->d['meta'][$key] ?? ''); }
         public function get_shipping_class(): string { return ''; }
+        public function get_catalog_visibility(): string { return $this->d['visibility'] ?? 'visible'; }
+        public function get_menu_order(): int { return $this->d['menu_order'] ?? 0; }
+    }
+    /** Old slugs WordPress keeps after a product's slug changes (several rows of _wp_old_slug). */
+    $GLOBALS['oldSlugs'] = [];
+    function get_post_meta(int $id, string $key = '', bool $single = false): mixed {
+        return $key === '_wp_old_slug' && !$single ? ($GLOBALS['oldSlugs'][$id] ?? []) : '';
     }
 
     $GLOBALS['terms'] = [];
@@ -173,6 +180,16 @@ namespace {
     $add(['id' => 152, 'type' => 'variation', 'attributes' => [sanitize_title('大小') => '']]);
     // tags stay on the old site; the product row names them for the report
     $GLOBALS['postTags'] = [60 => ['新品', '熱賣'], 10 => ['熱賣']];
+    // options no variation uses any more (the variation was deleted, the option left on the product)
+    $add(['id' => 160, 'type' => 'variable', 'children' => [161, 162], 'visibility' => 'search', 'menu_order' => -4,
+        'attributes' => [new CatAttr('尺寸', false, true, ['S', 'M', 'L']), new CatAttr('材質', false, false, ['棉', '麻'])]]);
+    $add(['id' => 161, 'type' => 'variation', 'attributes' => [sanitize_title('尺寸') => 'S']]);
+    $add(['id' => 162, 'type' => 'variation', 'status' => 'private', 'attributes' => [sanitize_title('尺寸') => 'M']]);
+    $add(['id' => 170, 'type' => 'variable', 'children' => [171], 'visibility' => 'hidden', 'menu_order' => 7, 'attributes' => [new CatAttr('pa_size', true, true)]]);
+    $GLOBALS['attrTerms'][170] = ['pa_size' => [$opt('small', '小'), $opt('large', '大')]];
+    $add(['id' => 171, 'type' => 'variation', 'attributes' => ['pa_size' => 'small']]);
+    $add(['id' => 180, 'type' => 'variable', 'children' => [], 'attributes' => [new CatAttr('口感', false, true, ['軟', '硬'])]]);
+    $GLOBALS['oldSlugs'] = [10 => ['old-ten', 'p-10', 'old-ten', '', '%e8%88%8a'], 160 => []];
 
     $export();
     $cats = $rows('product_categories.jsonl');
@@ -272,6 +289,23 @@ namespace {
         'EA10d exported: a disabled "any" before an enabled one leaves every option to the enabled one');
     check(($prows['60']['tag_names'] ?? null) === ['新品', '熱賣'] && ($prows['10']['tag_names'] ?? null) === ['熱賣'] && ($prows['100']['tag_names'] ?? null) === [],
         'ET1 a product row names its tags (they are not moved; the import report counts them)');
+
+    // ── 0.9.1: visibility, sort order, old slugs, options no variation uses ──
+    check(($prows['160']['catalog_visibility'] ?? null) === 'search' && ($prows['170']['catalog_visibility'] ?? null) === 'hidden'
+        && ($prows['10']['catalog_visibility'] ?? null) === 'visible' && ($prows['160']['menu_order'] ?? null) === -4 && ($prows['170']['menu_order'] ?? null) === 7
+        && ($prows['10']['menu_order'] ?? null) === 0, 'EV1 a product row carries its catalog visibility and its sort order as stored');
+    check(($prows['10']['old_slugs'] ?? null) === ['old-ten', '%e8%88%8a'] && ($prows['160']['old_slugs'] ?? null) === [],
+        'EV2 old slugs once each, without the slug in use now or empty ones');
+    check(($prows['160']['attributes'][0]['options'] ?? null) === ['S', 'M'] && ($prows['160']['attributes'][1]['options'] ?? null) === ['棉', '麻']
+        && ($prows['160']['unused_options'] ?? null) === [['name' => '尺寸', 'options' => ['L']]],
+        'EV3 an option no variation uses is left out of the product and named in unused_options (a disabled variation still uses its option; a descriptive attribute keeps all)');
+    check(($prows['170']['attributes'][0]['options'] ?? null) === ['小'] && ($prows['170']['attributes'][0]['option_slugs'] ?? null) === ['small']
+        && ($prows['170']['unused_options'] ?? null) === [['name' => '容量', 'options' => ['大']]],
+        'EV4 a global attribute drops the unused option together with its slug');
+    check(($prows['60']['unused_options'] ?? null) === [] && ($prows['80']['attributes'][0]['options'] ?? null) === array_map('strval', range(1, 101))
+        && ($prows['135']['attributes'][0]['options'] ?? null) === ['微', '全'] && ($prows['180']['attributes'][0]['options'] ?? null) === ['軟', '硬']
+        && ($prows['180']['unused_options'] ?? null) === [],
+        'EV5 every option used (split "any" included), an "any" not split, or no variation at all: all options stay');
 
     // ── which variation gets a combination, and the numbers of split pieces ──
     $Ex = \YangSheep\YsCartWooImport\Woo\YSCwciAttributeExport::class;

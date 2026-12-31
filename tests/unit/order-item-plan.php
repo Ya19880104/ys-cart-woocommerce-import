@@ -31,6 +31,7 @@ namespace {
     use YangSheep\YsCartWooImport\YsCart\OrderImporter;
 
     require dirname(__DIR__, 2) . '/src/YsCart/YSCwciPlainName.php';
+    require dirname(__DIR__, 2) . '/src/YsCart/YSCwciDeliveryTime.php';
     require dirname(__DIR__, 2) . '/src/YsCart/OrderImporter.php';
 
     $pass = 0; $fail = 0;
@@ -43,7 +44,11 @@ namespace {
     /** placeholder product id 9 */
     $target = static function (array $item) use ($resolve, $importer): array {
         MapRepository::$reads = [];
-        return $resolve->invoke($importer, 'fp', $item, 9);
+        $result = $resolve->invoke($importer, 'fp', $item, 9);
+        // Whether the product was matched (item images): checked in O7, left out of the comparisons above it.
+        $GLOBALS['lastFound'] = $result['found'] ?? null;
+        unset($result['found']);
+        return $result;
     };
     $seed = static function (): void {
         MapRepository::$maps = ['fp|product|30' => 300, 'fp|variant|30' => 3000, 'fp|product|40' => 400, 'fp|variant|41' => 410, 'fp|product|50' => 500];
@@ -68,6 +73,12 @@ namespace {
     $seed();
     check($target(['source_product_id' => '', 'source_variation_id' => '0']) === ['product_id' => 9, 'variant_id' => null] && MapRepository::$reads === [],
         'O6 an item without a product id reads nothing');
+    $found = [];
+    foreach ([['30', '0'], ['40', '41'], ['', '0'], ['99', '0']] as [$product, $variation]) {
+        $target(['source_product_id' => $product, 'source_variation_id' => $variation]);
+        $found[] = $GLOBALS['lastFound'];
+    }
+    check($found === [true, true, false, false], 'O7 the target says whether the product was matched (false on the placeholder product)');
 
     echo "Order item plan: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

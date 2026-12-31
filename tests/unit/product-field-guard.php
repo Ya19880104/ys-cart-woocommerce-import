@@ -185,6 +185,15 @@ namespace {
         'H6 gallery: the same pictures in the same order, however stored');
     check(Guard::hashes(['title' => 'T', 'stock_qty' => 5, 'label' => 'x', 'updated_at' => 'now', 'product_id' => 3]) === ['title' => Guard::hash('title', 'T')]
         && strlen(Guard::hash('title', 'T')) === 20, 'H7 stock, the variant label (follows its options), the parent and times are never compared');
+    // MySQL 8 的 JSON 欄位存檔時會重排鍵（MariaDB 不會）：選項的順序不算改過，值換了才算。
+    check(Guard::hash('attributes', ['顏色' => '紅', '容量' => '小']) === Guard::hash('attributes', '{"容量": "小", "顏色": "紅"}')
+        && Guard::hash('attributes', ['顏色' => '紅', '容量' => '小']) !== Guard::hash('attributes', ['顏色' => '紅', '容量' => '大'])
+        && Guard::hash('attributes', ['顏色' => '紅', '容量' => '小']) !== Guard::hash('attributes', ['顏色' => '小', '容量' => '紅']),
+        'H9 variant options read back in another key order (MySQL 8 JSON) are the same options; another value is not');
+    // 訂閱的試用天數：匯入寫 0、新站可能存成空值；兩個都是「沒有試用」。其他整數欄位的空值與 0 照舊分開。
+    check(Guard::hash('trial_days', null) === Guard::hash('trial_days', 0) && Guard::hash('trial_days', '') === Guard::hash('trial_days', '0')
+        && Guard::hash('trial_days', 7) !== Guard::hash('trial_days', 0) && Guard::hash('download_limit', null) !== Guard::hash('download_limit', 0),
+        'H10 no trial stored as empty or as 0 is the same; a trial length is not; other whole-number fields are unchanged');
 
     // ── K which fields are kept ──
     $data = ['title' => 'Old', 'price' => 100.0, 'stock_qty' => 3, 'is_active' => 0];
@@ -205,6 +214,26 @@ namespace {
         'K8 a field the record does not know, or the new site\'s row does not have: written from the old site');
     check(Guard::pending(['title' => 'Mine', 'price' => 1.0], ['title'], null) === ['v' => 1, 'fields' => [], 'pending' => ['price' => Guard::hash('price', 1.0)]],
         'K9 what is being written does not include a kept field (the name is sent as it is now, not written by the import)');
+    // 0.9.0 的紀錄：選項照舊站的鍵順序算雜湊、試用空值算成空字串。升級後第一次覆蓋匯入也不能誤判。
+    $legacy = static fn (string $field, string $canon): string => substr(sha1($field . "\0" . $canon), 0, 20);
+    $twoKeys = ['顏色' => '紅', '容量' => '小'];
+    $oldAttr = ['v' => 1, 'fields' => ['attributes' => $legacy('attributes', '{"顏色":"紅","容量":"小"}')]];
+    check(Guard::kept(['attributes' => $twoKeys], $oldAttr, ['attributes' => '{"容量": "小", "顏色": "紅"}']) === []
+        && Guard::kept(['attributes' => $twoKeys], $oldAttr, ['attributes' => '{"顏色": "紅", "容量": "小"}']) === []
+        && Guard::kept(['attributes' => $twoKeys], $oldAttr, ['attributes' => '{"容量": "大", "顏色": "紅"}']) === ['attributes']
+        && Guard::kept(['attributes' => $twoKeys], $oldAttr, ['attributes' => '{"容量": "小", "顏色": "紅", "尺寸": "S"}']) === ['attributes'],
+        'K10 a 0.9.0 record (options hashed in the old site\'s key order): the same options read back in another order are not a change; another or an extra option is');
+    $oldTrialEmpty = ['v' => 1, 'fields' => ['trial_days' => $legacy('trial_days', '')]];
+    $oldTrialZero = ['v' => 1, 'fields' => ['trial_days' => $legacy('trial_days', '0')]];
+    check(Guard::kept(['trial_days' => 0], $oldTrialEmpty, ['trial_days' => 0]) === [] && Guard::kept(['trial_days' => 0], $oldTrialZero, ['trial_days' => null]) === []
+        && Guard::kept(['trial_days' => 0], $oldTrialEmpty, ['trial_days' => 14]) === ['trial_days'] && Guard::kept(['trial_days' => 0], $oldTrialZero, ['trial_days' => 14]) === ['trial_days'],
+        'K11 a 0.9.0 trial record, empty or 0: no trial on the new site either way is not a change; a trial length is');
+    $promoted = Guard::pending(['attributes' => $twoKeys], [], ['v' => 1, 'fields' => [], 'pending' => ['attributes' => $legacy('attributes', '{"顏色":"紅","容量":"小"}')]],
+        ['attributes' => '{"容量": "小", "顏色": "紅"}']);
+    check(($promoted['fields']['attributes'] ?? '') === $legacy('attributes', '{"顏色":"紅","容量":"小"}') && ($promoted['pending']['attributes'] ?? '') === Guard::hash('attributes', $twoKeys),
+        'K12 an interrupted 0.9.0 write whose options came back in another key order still counts as written by the import');
+    check(Guard::kept(['attributes' => ['容量' => '小', '顏色' => '紅']], $oldAttr, ['attributes' => '{"顏色": "紅", "容量": "小"}']) === [],
+        'K13 a 0.9.0 record, the old site now lists the options in another order, the new site (MariaDB) kept the stored order: not a change');
     check(Guard::labels(['title', 'price']) === '名稱、價格' && mb_strlen(Guard::labels(array_keys(Guard::hashes(array_fill_keys(['title', 'slug', 'type', 'status', 'short_description', 'description',
         'sku', 'price', 'sale_price', 'image_url', 'gallery_urls', 'weight', 'length', 'width', 'height', 'is_virtual', 'download_limit', 'download_expiry_days', 'access_type'], 'x'))))) <= 60,
         'K7 field names for the report, short enough for one list entry');

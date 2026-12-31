@@ -39,9 +39,37 @@ final class JobRunner
     /** 美安外掛太舊而停批的那一句已寫進報告（同 YSCwciMeianCarry::STOP_NOTED）。 */
     private const MEIAN_STOP_NOTED = 'meian_outdated_noted';
 
+    /** 指令（wp ys-wc-import job-run）跑完一批後，背景排程要再等多久才接手同一個工作（秒）。 */
+    private const CLI_HOLD_SECONDS = 600;
+
     public function runScheduledJob($jobId): void
     {
-        $this->runNext((int)$jobId);
+        $jobId = (int)$jobId;
+        $until = (int)get_option(self::cliHoldKey($jobId), 0);
+        if ($until > time()) {
+            // 指令正在跑這個工作：背景不接（指令掛的 filter 套不到背景跑的批次），改到標記過期後再看；指令停了滿 10 分鐘才接手。
+            (new Scheduler())->enqueueAt($jobId, $until + 5);
+            return;
+        }
+        $this->runNext($jobId);
+    }
+
+    /** 標記這個工作正由指令在跑：從現在起 CLI_HOLD_SECONDS 秒內，背景排程不接。 */
+    public static function holdForCli(int $jobId): void
+    {
+        delete_option(self::cliHoldKey($jobId));
+        add_option(self::cliHoldKey($jobId), (string)(time() + self::CLI_HOLD_SECONDS), '', 'no');
+    }
+
+    /** 拿掉指令的標記（工作做完或不存在）。 */
+    public static function releaseCliHold(int $jobId): void
+    {
+        delete_option(self::cliHoldKey($jobId));
+    }
+
+    private static function cliHoldKey(int $jobId): string
+    {
+        return 'ys_cwci_job_cli_' . $jobId;
     }
 
     /**

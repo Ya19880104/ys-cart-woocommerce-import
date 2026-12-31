@@ -72,6 +72,9 @@ final class ProductExporter
             // meian：舊站美安外掛的商品標記 is_shopcom（沒有是 null），見 YSCwciMeianSource::product()。
             [$attributes, $axes, $renamed] = YSCwciAttributeExport::product($product);
             $record = $this->serializeProduct($product, $attributes, $renamed) + ['subscription' => $parentTerms, 'meian' => YSCwciMeianSource::product($product)];
+            $variationRows = $this->serializeVariations($variations, $product, $axes);
+            // 0.9.1：沒有規格在用的選項不帶（帶過去會在商品頁顯示成缺貨），名稱記在 unused_options 給匯入報告列出。
+            [$record['attributes'], $record['unused_options']] = YSCwciAttributeExport::usedOnly($record['attributes'], $variationRows);
             $plan = null;
             if (Terms::addsPlan($product)) {
                 // 單品訂閱：YS 的訂閱商品要有方案列，替它補一列（商品列的屬性換成方案軸）。
@@ -82,7 +85,7 @@ final class ProductExporter
                 $writer->appendJsonLine($packageId, 'product_variants.jsonl', $plan);
             }
 
-            foreach ($this->serializeVariations($variations, $product, $axes) as $row) {
+            foreach ($variationRows as $row) {
                 $writer->appendJsonLine($packageId, 'product_variants.jsonl', $row);
             }
         }
@@ -175,7 +178,34 @@ final class ProductExporter
             // 標籤這一版不搬，只帶名稱給匯入報告列出（標籤數、名稱、有標籤的商品數）。
             'tag_names' => $this->tagNames($product->get_id()),
             'shipping_class' => Terms::shippingClass($product),
+            // 0.9.1：目錄可見度（visible、catalog 只在商店、search 只在搜尋結果、hidden）、排序（menu_order）、舊網址代稱。
+            'catalog_visibility' => method_exists($product, 'get_catalog_visibility') ? (string)$product->get_catalog_visibility() : 'visible',
+            'menu_order' => method_exists($product, 'get_menu_order') ? (int)$product->get_menu_order() : 0,
+            'old_slugs' => $this->oldSlugs((int)$product->get_id(), (string)$product->get_slug()),
+            'unused_options' => [],
         ], $kept, false);
+    }
+
+    /**
+     * WordPress 在商品換網址代稱後留下的舊代稱（_wp_old_slug，可能好幾筆）：每個只列一次，不含現在的代稱與空的，最多 20 個。
+     *
+     * @return list<string>
+     */
+    private function oldSlugs(int $id, string $current): array
+    {
+        if (!function_exists('get_post_meta')) {
+            return [];
+        }
+        $slugs = get_post_meta($id, '_wp_old_slug', false);
+        $out = [];
+        foreach (is_array($slugs) ? $slugs : [] as $slug) {
+            $slug = is_scalar($slug) ? trim((string)$slug) : '';
+            if ($slug !== '' && $slug !== $current && !in_array($slug, $out, true)) {
+                $out[] = $slug;
+            }
+        }
+
+        return array_slice($out, 0, 20);
     }
 
     /**

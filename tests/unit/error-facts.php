@@ -105,7 +105,7 @@ namespace {
 
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php', 'Database/YSCwciErrorFacts.php',
-        'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'YsCart/YSCwciPlainName.php', 'YsCart/OrderImporter.php',
+        'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciDeliveryTime.php', 'YsCart/OrderImporter.php',
         'Jobs/JobRunner.php', 'Backups/SqlBackupManager.php', 'Rest/BackupController.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }

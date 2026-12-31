@@ -14,7 +14,8 @@ use YangSheep\YsCartWooImport\YsCart\YSCwciPlainName;
 /**
  * 匯出 WooCommerce Subscriptions 的訂閱（subscriptions.jsonl）。
  *
- * 只輸出白名單欄位：不輸出訂單 meta、訂單備註、金流外掛設定、交易編號以外的付款資料。
+ * 只輸出白名單欄位：不輸出訂單 meta、訂單備註（內部備註）、金流外掛設定、交易編號以外的付款資料。
+ * 訂閱自己的顧客備註（customer note）0.9.1 起輸出。
  * 品項 meta 預設不輸出，只帶站台用 filter 列出的 key（YSCwciSourceFields::subscriptionItemMeta()），存卡片資料的 key 永遠不帶。
  * 超商門市只輸出代號、名稱、地址三欄（YSCwciSourceFields::pickupStore()）。
  * 續扣用哪張卡在這裡算好（YSCwciTokenPicker），只輸出 token id 與來源代碼；token 本身走另外的加密封包。
@@ -191,8 +192,17 @@ final class YSCwciSubscriptionExporter
                 static fn (string $key): mixed => method_exists($subscription, 'get_meta') ? $subscription->get_meta($key) : null,
                 static fn (): array => []
             ),
+            // 0.9.1：訂閱自己的顧客備註（不拿首期或上一期訂單的；內部的訂單備註照舊不輸出）。
+            'customer_note' => method_exists($subscription, 'get_customer_note') ? (string)$subscription->get_customer_note() : '',
+            // 0.9.1：訂閱自己的希望配達時段欄位（照實帶；續約照這一份，不拿首期訂單的）。都沒有是 null。
+            'delivery_time' => YSCwciSourceFields::deliveryTime(
+                static fn (string $key): mixed => method_exists($subscription, 'get_meta') ? $subscription->get_meta($key) : null
+            ),
             'renewals' => $renewals,
             'renewal_count' => count($renewals),
+            // 0.9.1：舊站付過幾期（首期訂單與續約訂單中狀態是處理中或已完成的），給新站的「最少付款期數」用。
+            'paid_periods' => ($parent !== null && in_array(self::status((string)$parent->get_status()), self::PAID_STATUSES, true) ? 1 : 0)
+                + count(array_filter($renewals, static fn (array $r): bool => in_array($r['status'], self::PAID_STATUSES, true))),
         ];
     }
 

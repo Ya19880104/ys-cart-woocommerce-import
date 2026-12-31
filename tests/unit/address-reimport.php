@@ -62,10 +62,12 @@ namespace YangSheep\Ecommerce\Models {
     final class YSCustomer {
         public static array $rows = [];
         public static array $updates = [];
+        /** 新建會員時核心先帶進去的欄位（例如從帳號帶的名稱）。 */
+        public static array $prefill = [];
         public static function convert_wp_user(int $userId): int {
             foreach (self::$rows as $id => $row) { if ($row->user_id === $userId) { return $id; } }
             $id = 200 + count(self::$rows) + 1;
-            self::$rows[$id] = (object)['id' => $id, 'user_id' => $userId, 'birthday' => null];
+            self::$rows[$id] = (object)(['id' => $id, 'user_id' => $userId, 'birthday' => null] + self::$prefill);
             return $id;
         }
         public static function update(int $id, array $data): bool {
@@ -97,7 +99,7 @@ namespace {
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php', 'Database/YSCwciFieldReport.php',
         'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciBirthday.php', 'YsCart/YSCwciPasswordImport.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciOrderImportPolicy.php',
         'YsCart/YSCwciTaiwanAddress.php', 'YsCart/OrderMapper.php', 'YsCart/CustomerMapper.php', 'YsCart/YSCwciAccountFacts.php', 'YsCart/YSCwciCustomerRoles.php',
-        'YsCart/CustomerImporter.php', 'YsCart/OrderImporter.php'] as $file) {
+        'YsCart/CustomerImporter.php', 'YsCart/YSCwciDeliveryTime.php', 'YsCart/OrderImporter.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require_once $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -278,6 +280,83 @@ namespace {
     PackageReader::$rows = [$member('6', 'f@example.invalid', $woo('新北市', '板橋區', '某路 6 號'))];
     (new CustomerImporter())->importBatch(15, ['mode' => 'skip'] + $plain, [], ['max_rows' => 10]);
     check(YSCustomer::$rows[156]->billing_address === '新站自己建的會員', 'D4 "skip imported" still leaves a member who was on the new site alone');
+    // D5：鄉鎮欄空白：地址開頭是那個縣市的鄉鎮就填進鄉鎮（地址原文不動），比不到就留空、列進「鄉鎮讀不到」；不拿縣市補。
+    PackageReader::$rows = [['source_id' => '8', 'email' => 'h@example.invalid', 'display_name' => 'M8', 'billing' => $woo('新北市', '', '板橋區某路 8 號'), 'shipping' => $woo('新北市', '', '某路 8 號')]];
+    $db->summaries = [];
+    (new CustomerImporter())->importBatch(17, $plain, [], ['max_rows' => 10]);
+    $h = YSCustomer::$rows[array_key_last(YSCustomer::$rows)];
+    check($h->billing_state === '' && $h->billing_city === '新北市' && $h->billing_district === '板橋區' && $h->billing_address === '板橋區某路 8 號'
+        && $h->shipping_state === '' && $h->shipping_city === '新北市' && $h->shipping_district === '' && $h->shipping_address === '某路 8 號',
+        'D5 a member whose township is empty: filled from the start of the street when it is one of that county\'s, else left empty (never the county)');
+    check(($sums($db)['tw_district_missing_customer'] ?? null) === ['8'] && ($sums($db)['tw_billing_address'] ?? null) === ['town_from_address' => 1]
+        && ($sums($db)['tw_shipping_address'] ?? null) === ['county_only' => 1] && !isset($sums($db)['tw_not_converted_customer'])
+        && str_contains(json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '鄉鎮讀不到、新站只放縣市的會員（1 位，舊站會員編號）：8')
+        && !str_contains(json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '某路'),
+        'D6 the member is listed under "township unreadable" by the old-site number, with no address text');
+    $said = json_encode($db->summaries, JSON_UNESCAPED_UNICODE);
+    check(str_contains($said, '只讀得到縣市，地址開頭是那個縣市底下的鄉鎮市區，填進鄉鎮市區（地址原文不動） 1 筆') && str_contains($said, '鄉鎮欄空白，只放縣市，鄉鎮市區留空（清單見下面） 1 筆')
+        && !str_contains($said, '（town_from_address）') && !str_contains($said, '（county_only）'),
+        'D7 both are counted as written (the county is), not as skipped');
+
+    // R 段：會員「更新」時，新站跟舊站不同、換成舊站內容的欄位列進報告（「會員 舊站編號：欄位」，不寫姓名、電話、地址）。
+    $restored = static function (ReimportDb $db): ?array {
+        foreach ($db->summaries as $row) {
+            $ctx = json_decode((string)$row['context_json'], true);
+            if (($ctx['list'] ?? '') === 'customer_restored') {
+                return ['ids' => $ctx['ids'], 'message' => (string)$row['message']];
+            }
+        }
+        return null;
+    };
+    $memberR = static fn (string $street): array => ['source_id' => '9', 'email' => 'r@example.invalid', 'display_name' => 'M9', 'first_name' => '小明', 'last_name' => '王',
+        'billing' => $woo('新北市', '板橋區', $street), 'shipping' => $woo('新北市', '板橋區', $street)];
+    PackageReader::$rows = [$memberR('某路 9 號')];
+    $db->summaries = [];
+    YSCustomer::$prefill = ['display_name' => 'r', 'country' => 'TW'];
+    (new CustomerImporter())->importBatch(18, $plain, [], ['max_rows' => 10]);
+    YSCustomer::$prefill = [];
+    $rid = array_key_last(YSCustomer::$rows);
+    check($restored($db) === null && YSCustomer::$rows[$rid]->display_name === 'M9',
+        'R1 a member this import creates is not listed (even when the core filled in a name from the account first)');
+    $db->summaries = [];
+    YSCustomer::$rows[$rid]->shipping_address .= ' ';
+    YSCustomer::$rows[$rid]->billing_address2 = null;
+    YSCustomer::$rows[$rid]->phone = '';
+    YSCustomer::$rows[$rid]->billing_name = null;
+    (new CustomerImporter())->importBatch(19, $plain, [], ['max_rows' => 10]);
+    check($restored($db) === null && YSCustomer::$rows[$rid]->phone === '0900',
+        'R2 the same package again: nothing listed (spaces around do not count; a blank on the new site that the import fills is not a replacement)');
+    YSCustomer::$rows[$rid]->display_name = '新站改的名字';
+    YSCustomer::$rows[$rid]->phone = '0911';
+    YSCustomer::$rows[$rid]->shipping_address = '新站改的收件路';
+    YSCustomer::$rows[$rid]->shipping_name = '新站改的收件人';
+    $db->summaries = [];
+    (new CustomerImporter())->importBatch(20, $plain, [], ['max_rows' => 10]);
+    $said = $restored($db);
+    check(($said['ids'] ?? null) === ['會員 9：名稱、電話、收件資料'] && YSCustomer::$rows[$rid]->shipping_address === '某路 9 號' && YSCustomer::$rows[$rid]->phone === '0900',
+        'R3 changed on the new site, "update" writes the old site back: listed with the member number and the fields');
+    check(str_contains($said['message'] ?? '', '（1 位，「舊站會員編號：欄位」）：會員 9：名稱、電話、收件資料')
+        && !str_contains(json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '新站改的') && !str_contains(json_encode($db->summaries, JSON_UNESCAPED_UNICODE), '0911'),
+        'R4 the sentence says how many members; no name, phone or address text in the report');
+    YSCustomer::$rows[$rid]->display_name = '新站改的名字';
+    YSCustomer::$rows[$rid]->billing_address = '新站改的帳單路';
+    $db->summaries = [];
+    (new CustomerImporter())->importBatch(21, $keep, [], ['max_rows' => 10]);
+    check(($restored($db)['ids'] ?? null) === ['會員 9：名稱'] && YSCustomer::$rows[$rid]->billing_address === '新站改的帳單路',
+        'R5 with "keep addresses changed on the new site": the kept group is not listed, the name the import writes is');
+    YSCustomer::$rows[$rid]->display_name = '新站改的名字';
+    $db->summaries = [];
+    (new CustomerImporter())->importBatch(22, ['mode' => 'skip'] + $plain, [], ['max_rows' => 10]);
+    check($restored($db) === null && YSCustomer::$rows[$rid]->display_name === '新站改的名字', 'R6 "skip imported" writes nothing and lists nothing');
+    $uid = (int)$GLOBALS['existingUsers']['r@example.invalid'];
+    $GLOBALS['userMeta'][$uid][YangSheep\YsCartWooImport\YsCart\YSCwciPasswordImport::MARKER] = ['source' => 'fp', 'state' => 'done'];
+    $GLOBALS['userMeta'][$uid]['first_name'] = '新站改的名';
+    YSCustomer::$rows[$rid]->display_name = 'M9';
+    YSCustomer::$rows[$rid]->billing_address = '某路 9 號';
+    $db->summaries = [];
+    (new CustomerImporter())->importBatch(23, $plain, [], ['max_rows' => 10]);
+    check(($restored($db)['ids'] ?? null) === ['會員 9：帳號姓名'] && $GLOBALS['userMeta'][$uid]['first_name'] === '小明',
+        'R7 an account this import created, its first or last name changed on the new site: written back and listed as the account name');
 
     // ── orders: overwrite keeps an address changed on the new site ──
     $importer = (new ReflectionClass(OrderImporter::class))->newInstanceWithoutConstructor();
@@ -316,6 +395,17 @@ namespace {
     $out = $guard((object)$blankOrder, $data, $record);
     check($out['billing_city'] === '新北市' && $out['shipping_district'] === '中和區' && ($fields2->mergedWith([])['address_repair'] ?? null) === ['imported' => 2]
         && $fields2->listsWith([]) === [], 'O5 an order row with only the default country counts as empty: written, not listed');
+    $fields3 = new YSCwciFieldReport();
+    \Closure::bind(function () use ($fields3): void { $this->fields = $fields3; }, $importer, OrderImporter::class)();
+    $note = \Closure::bind(fn (array $record) => $this->noteTaiwan($record), $importer, OrderImporter::class);
+    $note(['number' => '7002', 'billing' => $woo('新北市', '板橋區', '某路 1 號'), 'shipping' => $woo('新北市', '', '收件路 2 號')]);
+    $note(['number' => '7003', 'billing' => $woo('新北市', '新北市', '某路 1 號'), 'shipping' => $woo('新北市', '', '收件路 3 號')]);
+    $note(['number' => '7004', 'billing' => $woo('新北市', '新北市', '板橋區某路 1 號'), 'shipping' => $woo('新北市', '板橋區', '收件路 4 號')]);
+    $lists3 = $fields3->listsWith([]);
+    check(($lists3['tw_district_missing_order']['ids'] ?? null) === ['#7002', '#7003'] && !isset($lists3['tw_not_converted_order'])
+        && ($fields3->mergedWith([])['tw_billing_address'] ?? null) === ['direct' => 1, 'same_county' => 1, 'town_from_address' => 1]
+        && ($fields3->mergedWith([])['tw_shipping_address'] ?? null) === ['county_only' => 2, 'direct' => 1],
+        'O7 orders whose township is unreadable are listed once each by the old-site number; one filled from its street is not');
 
     unlink($core . '/assets/js/ys-ec-tw-zip-data.js');
     @rmdir($core . '/assets/js');

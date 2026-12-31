@@ -401,6 +401,10 @@ final class YSCwciTokenCommand
      * command again for the next rows. An order import whose site has a too old Meian plugin does not start (the
      * command ends with an error); update the Meian plugin within 24 hours, then run the command again.
      *
+     * While this command runs a job, the site schedule does not run batches of the same job (filters added for this
+     * command would not apply to them). The site schedule takes the job over 10 minutes after the last batch run by
+     * this command; a finished job needs nothing more.
+     *
      * ## OPTIONS
      *
      * <job_id>
@@ -415,8 +419,16 @@ final class YSCwciTokenCommand
             \WP_CLI::error('Give the job number shown on the import page.');
         }
 
+        // 指令在跑的工作，背景排程不接（這個指令掛的 filter 套不到背景跑的批次）；跑完的工作拿掉標記，
+        // 還沒跑完的從這一批結束起再等 10 分鐘，指令中斷滿 10 分鐘背景才接手。
+        JobRunner::holdForCli($jobId);
         $result = (new JobRunner())->runNext($jobId);
         $status = (string)($result['status'] ?? '');
+        if (($result['done'] ?? false) === true || $status === 'missing') {
+            JobRunner::releaseCliHold($jobId);
+        } else {
+            JobRunner::holdForCli($jobId);
+        }
         if (array_key_exists('processed', $result)) {
             \WP_CLI::log(sprintf('Processed: %d, succeeded: %d', (int)$result['processed'], (int)($result['success'] ?? 0)));
         }
@@ -449,7 +461,7 @@ final class YSCwciTokenCommand
         if (in_array($status, ['missing', 'locked', 'reconciliation_required'], true)) {
             \WP_CLI::error($status . ': ' . (string)($result['message'] ?? 'The batch did not run.'));
         }
-        \WP_CLI::success(($result['done'] ?? false) === true ? 'The job has finished.' : 'Batch done. More batches remain; they also run on the site schedule.');
+        \WP_CLI::success(($result['done'] ?? false) === true ? 'The job has finished.' : 'Batch done. More batches remain: run this command again. The site schedule takes the job over 10 minutes after the last batch run by this command.');
     }
 
     /**

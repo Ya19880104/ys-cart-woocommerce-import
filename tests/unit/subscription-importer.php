@@ -207,6 +207,24 @@ namespace YangSheep\Ecommerce\Services\Subscription {
         }
     }
 
+    /** Stand-in for the core 3.0.7 subscription note service: notes per subscription id, cleaned like the core. */
+    final class YSSubscriptionNote {
+        public const MAX_LENGTH = 500;
+        public static array $notes = [];
+        public static array $calls = [];
+        public static bool $ready = true;
+        public static function reset(array $notes = []): void { self::$notes = $notes; self::$calls = []; self::$ready = true; }
+        public static function schema_ready(): bool { return self::$ready; }
+        public static function set(int $subscription_id, string $note): bool {
+            self::$calls[] = "set {$subscription_id}";
+            $clean = str_replace("\r\n", "\n", trim(strip_tags($note)));
+            if (mb_strlen($clean) > self::MAX_LENGTH) { return false; }
+            self::$notes[$subscription_id] = $clean;
+            return true;
+        }
+        public static function of(object $subscription): string { return self::$notes[(int)$subscription->id] ?? ''; }
+    }
+
     /** Stand-in for the core trash service: records delete() calls with the exact arguments, answers what the cell sets. */
     final class YSSubscriptionTrashService {
         public static array $deletes = [];
@@ -219,6 +237,23 @@ namespace YangSheep\Ecommerce\Services\Subscription {
             if (self::$throw) { throw new \RuntimeException('trash exploded SQLSTATE secret-detail'); }
             return self::$answer ?? ['outcome' => 'trashed', 'code' => 'subscription_trashed', 'message' => '訂閱已移到垃圾桶。', 'subscription_id' => $subscription_id];
         }
+    }
+}
+
+namespace YangSheep\YSCartTcat\Shipping {
+    /** Stand-in for the Black Cat plugin's delivery time entry (static methods); a subscription read falls back to nothing here. */
+    final class YSTcatDeliveryTime {
+        public static array $codes = [];
+        public static array $calls = [];
+        public static bool $ready = true;
+        public static function reset(array $codes = []): void { self::$codes = $codes; self::$calls = []; self::$ready = true; }
+        public static function is_ready(): bool { return self::$ready; }
+        public static function remember_order(int $order_id, string $code): bool { self::$calls[] = "order {$order_id} {$code}"; return false; }
+        public static function remember_subscription(int $subscription_id, string $code): bool {
+            self::$calls[] = "write {$subscription_id} {$code}"; self::$codes[$subscription_id] = $code; return true;
+        }
+        public static function order_code(int $order_id): ?string { return null; }
+        public static function subscription_code(int $subscription_id): ?string { self::$calls[] = "read {$subscription_id}"; return self::$codes[$subscription_id] ?? null; }
     }
 }
 
@@ -238,6 +273,8 @@ namespace {
     use YangSheep\Ecommerce\Models\YSSubscription as Sub;
     use YangSheep\Ecommerce\Services\Subscription\YSSubscriptionImportGate as Gate;
     use YangSheep\Ecommerce\Services\Subscription\YSSubscriptionTrashService as Trash;
+    use YangSheep\Ecommerce\Services\Subscription\YSSubscriptionNote as CoreNote;
+    use YangSheep\YSCartTcat\Shipping\YSTcatDeliveryTime as Tcat;
     use YangSheep\YsCartWooImport\Packages\PackageReader;
     use YangSheep\YsCartWooImport\Subscriptions\YSCwciImportGate as GateAdapter;
     use YangSheep\YsCartWooImport\Subscriptions\YSCwciSubscriptionImporter as Importer;
@@ -245,7 +282,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciLineOptions.php',
-        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
+        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -870,6 +907,127 @@ namespace {
         && !array_key_exists('renewal_shipping_fixed', $extraOf($db)), 'CI18 the report row says the renewal shipping is not fixed; the map records nothing for it');
     $r = GateAdapter::release(701);
     check(($r['renewal_shipping']['state'] ?? '') === 'core_missing', 'CI19 the release result says the core cannot fix it');
+
+    // ── 0.9.1: periods paid on the old site, kept in the map for the core's minimum paid periods ──
+    $db = freshDb(); PackageReader::$rows = [subRow(['paid_periods' => 4])]; runBatch();
+    check(($extraOf($db)['paid_periods'] ?? null) === 4, 'PP1 a new subscription records the periods paid on the old site');
+    $before = count($db->mapWrites());
+    PackageReader::$rows = [subRow(['paid_periods' => 5])]; runBatch();
+    check(($extraOf($db)['paid_periods'] ?? null) === 5 && count($db->mapWrites()) === $before + 1, 'PP2 a later package with one more paid period updates it (one map write)');
+    $before = count($db->mapWrites());
+    runBatch();
+    check(count($db->mapWrites()) === $before, 'PP3 the same number again writes nothing');
+    PackageReader::$rows = [subRow(['paid_periods' => 6])]; runBatch(['dry_run' => true]);
+    check(($extraOf($db)['paid_periods'] ?? null) === 5 && count($db->mapWrites()) === $before, 'PP4 a dry run does not write it');
+    PackageReader::$rows = [subRow()]; runBatch();
+    check(($extraOf($db)['paid_periods'] ?? null) === 5, 'PP5 a package without the number leaves the recorded one');
+    foreach ([-1, '3', 1000000, 2.5, null] as $bad) {
+        $db = freshDb(); PackageReader::$rows = [subRow(['paid_periods' => $bad])]; runBatch();
+        check(!array_key_exists('paid_periods', $extraOf($db)), 'PP6 a number that is not a whole number from 0 to 999999 is not recorded (' . json_encode($bad) . ')');
+    }
+    $db = freshDb(); runBatch();
+    check(!array_key_exists('paid_periods', $extraOf($db)), 'PP7 a package exported by an earlier version records nothing');
+
+    // ── 0.9.1: preferred delivery time of the subscription, written through the Black Cat plugin ──
+    /** The delivery time counts of the runs since the last call (the summary rows read are dropped). */
+    $dtCounts = static function (SubImportDb $db): ?array {
+        $counts = null;
+        foreach ($db->summaries as $row) {
+            $ctx = json_decode((string)($row['context_json'] ?? ''), true);
+            if (($ctx['field'] ?? '') === 'subscription_delivery_time') { $counts = $ctx['counts'] ?? null; }
+        }
+        $db->summaries = [];
+        return $counts;
+    };
+    $dt = static fn (string $customer, string $tcat = '01'): array => ['delivery_time' => ['可收貨時間' => $customer, '_wpbr_tcat_delivery_time' => $tcat]];
+    Tcat::reset(); $db = freshDb(); PackageReader::$rows = [subRow($dt('14~18時'))]; runBatch();
+    check(Tcat::$codes === [701 => '02'] && ($extraOf($db)['delivery_time'] ?? null) === '02' && !in_array('read 701', Tcat::$calls, true),
+        'DT1 a subscription this import created: the customer pick is written for it without reading back, and remembered in the map');
+    check($dtCounts($db) === ['imported' => 1], 'DT2 the field summary counts it');
+    Tcat::reset([701 => '02']); PackageReader::$rows = [subRow($dt('13時前'))]; runBatch();
+    check(Tcat::$codes === [701 => '01'] && ($extraOf($db)['delivery_time'] ?? null) === '01' && $dtCounts($db) === ['updated' => 1],
+        'DT3 imported again, still in the gate, the new site left it and the old site changed it: follows the old site');
+    Tcat::reset([701 => '04']); PackageReader::$rows = [subRow($dt('14~18時'))]; runBatch();
+    check(Tcat::$codes === [701 => '04'] && ($extraOf($db)['delivery_time'] ?? null) === '01' && $dtCounts($db) === ['kept_existing' => 1],
+        'DT4 changed on the new site: kept, the import record stays');
+    Tcat::reset([701 => '01']); $before = count($db->mapWrites()); PackageReader::$rows = [subRow($dt('不指定', '01'))]; runBatch();
+    check(Tcat::$calls === ['read 701'] && count($db->mapWrites()) === $before && $dtCounts($db) === ['unchanged' => 1],
+        'DT5 the same as the import wrote: nothing written, the map not rewritten');
+    Tcat::reset([701 => '01']); PackageReader::$rows = [subRow($dt('14~18時'))]; runBatch(['dry_run' => true]);
+    check(Tcat::$codes === [701 => '01'] && !in_array('write 701 02', Tcat::$calls, true), 'DT6 a dry run writes nothing');
+    Sub::$rows[701] = (object)['id' => 701, 'soft_deleted_at' => null, 'status' => 'active', 'hold_reason' => null, 'pause_source' => null];
+    Tcat::reset([701 => '01']); PackageReader::$rows = [subRow($dt('14~18時'))]; runBatch();
+    check(Tcat::$codes === [701 => '01'] && $dtCounts($db) === ['kept_existing' => 1], 'DT7 released on the new site: a value there is kept even if the import wrote it');
+    Tcat::reset(); PackageReader::$rows = [subRow($dt('14~18時'))]; runBatch();
+    check(Tcat::$codes === [701 => '02'] && ($extraOf($db)['delivery_time'] ?? null) === '02' && $dtCounts($db) === ['imported' => 1], 'DT8 released, nothing on the new site: filled');
+    Sub::$rows[701] = (object)['id' => 701, 'soft_deleted_at' => '2026-12-20 10:00:00'];
+    Tcat::reset(); PackageReader::$rows = [subRow($dt('13時前'))]; runBatch();
+    check(Tcat::$calls === [] && $dtCounts($db) === null, 'DT9 in the core trash: the plugin is not called');
+    unset(Sub::$rows[701]);
+    Tcat::reset([701 => '02']); PackageReader::$rows = [subRow()]; runBatch();
+    check(Tcat::$calls === [] && ($extraOf($db)['delivery_time'] ?? null) === '02' && $dtCounts($db) === null,
+        'DT10 a package from an earlier version: nothing called, the record kept');
+    Tcat::reset(); $db = freshDb(); PackageReader::$rows = [subRow(['delivery_time' => null])]; runBatch();
+    check(Tcat::$calls === [] && !array_key_exists('delivery_time', $extraOf($db)) && $dtCounts($db) === ['missing' => 1],
+        'DT11 no time on the old site: nothing called, counted as missing');
+    Tcat::reset(); Tcat::$ready = false; $db = freshDb(); PackageReader::$rows = [subRow($dt('13時前'))]; runBatch();
+    check(Tcat::$codes === [] && !array_key_exists('delivery_time', $extraOf($db)) && $dtCounts($db) === ['tcat_not_ready' => 1]
+        && (lastReport($db)['message'] ?? '') === 'created', 'DT12 the plugin table not upgraded: the subscription is imported as before, the summary says why');
+    Tcat::reset([705 => '04']); $db = freshDb(); Sub::$existing = (object)['id' => 705, 'soft_deleted_at' => null]; PackageReader::$rows = [subRow($dt('13時前'))]; runBatch();
+    check(Tcat::$codes === [705 => '04'] && $dtCounts($db) === ['kept_existing' => 1], 'DT13 a core subscription the import adopts: a value already there is kept');
+    Sub::$existing = null;
+
+    // ── 0.9.1: the subscription's own customer note, written through the core note service ──
+    $noteCounts = static function (SubImportDb $db): ?array {
+        $counts = null;
+        foreach ($db->summaries as $row) {
+            $ctx = json_decode((string)($row['context_json'] ?? ''), true);
+            if (($ctx['field'] ?? '') === 'subscription_note') { $counts = $ctx['counts'] ?? null; }
+        }
+        $db->summaries = [];
+        return $counts;
+    };
+    $sha = static fn (string $text): string => hash('sha256', $text);
+    CoreNote::reset(); $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => '請放管理室'])]; runBatch();
+    check(CoreNote::$notes === [701 => '請放管理室'] && ($extraOf($db)['customer_note_sha256'] ?? null) === $sha('請放管理室') && $noteCounts($db) === ['imported' => 1],
+        'NT1 a new subscription: the note is written after it is created and held, its hash (not the text) kept in the map');
+    check(!array_key_exists('customer_note', Sub::$created[0] ?? []) && !str_contains((string)json_encode($db->maps), '請放管理室')
+        && !str_contains((string)json_encode($db->errors), '請放管理室'), 'NT2 the note is never sent with create() and never lands in the map or the report');
+    $events = Gate::$events;
+    check(array_search('create', $events, true) < array_search('hold', $events, true), 'NT3 the core row is created and held before the note is written');
+    CoreNote::$calls = []; $before = count($db->mapWrites()); runBatch();
+    check(CoreNote::$calls === ['set 701'] && count($db->mapWrites()) === $before && $noteCounts($db) === ['unchanged' => 1],
+        'NT4 imported again with the same note while held: the core gets the same text (it writes nothing), unchanged, the map not rewritten');
+    PackageReader::$rows = [subRow(['customer_note' => '請放警衛室'])]; runBatch();
+    check(CoreNote::$notes[701] === '請放警衛室' && ($extraOf($db)['customer_note_sha256'] ?? null) === $sha('請放警衛室') && $noteCounts($db) === ['updated' => 1],
+        'NT5 held, still the imported note, the old site changed it: follows the old site');
+    CoreNote::$notes[701] = '店家改過'; PackageReader::$rows = [subRow(['customer_note' => '請放大門'])]; runBatch();
+    check(CoreNote::$notes[701] === '店家改過' && $noteCounts($db) === ['kept_existing' => 1], 'NT6 changed on the new site: kept');
+    Sub::$rows[701] = (object)['id' => 701, 'soft_deleted_at' => null, 'status' => 'active', 'hold_reason' => null, 'pause_source' => null];
+    CoreNote::$notes = []; runBatch();
+    check(CoreNote::$notes === [] && $noteCounts($db) === ['kept_existing' => 1] && ($extraOf($db)['customer_note_sha256'] ?? null) === $sha('請放警衛室'),
+        'NT7 released, the imported note cleared on the new site: never written back, the record kept');
+    unset(Sub::$rows[701]);
+    CoreNote::$notes = []; runBatch();
+    check(CoreNote::$notes === [] && $noteCounts($db) === ['kept_existing' => 1], 'NT7a held, cleared on the new site: never written back either');
+    CoreNote::reset(); CoreNote::$ready = false; $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => '請放大門'])]; runBatch(); $noteCounts($db);
+    Sub::$rows[701] = (object)['id' => 701, 'soft_deleted_at' => null, 'status' => 'active', 'hold_reason' => null, 'pause_source' => null];
+    CoreNote::$ready = true; runBatch();
+    check(CoreNote::$notes === [701 => '請放大門'] && $noteCounts($db) === ['imported' => 1], 'NT7b released, the core could not take the note the first time: filled now');
+    PackageReader::$rows = [subRow(['customer_note' => '再改一次'])]; runBatch();
+    check(CoreNote::$notes[701] === '請放大門' && $noteCounts($db) === ['kept_existing' => 1], 'NT8 released with a note, even the imported one: never rewritten');
+    unset(Sub::$rows[701]);
+    CoreNote::reset(); $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => str_repeat('長', 501)])]; runBatch();
+    check(CoreNote::$notes === [] && $noteCounts($db) === ['too_long' => 1] && (lastReport($db)['message'] ?? '') === 'created', 'NT9 a note over 500 characters: not written, the subscription is imported');
+    CoreNote::reset(); $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => str_repeat('長', 501)])]; runBatch();
+    $rows = json_encode($db->summaries, JSON_UNESCAPED_UNICODE) ?: '';
+    check(str_contains($rows, 'too_long') && str_contains($rows, '#501'), 'NT10 the summary counts it as too long and lists the old subscription number');
+    CoreNote::reset(); CoreNote::$ready = false; $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => '請放管理室'])]; runBatch();
+    check(CoreNote::$calls === [] && $noteCounts($db) === ['note_not_ready' => 1] && (lastReport($db)['message'] ?? '') === 'created', 'NT11 the note column not ready: nothing written, the subscription imported');
+    CoreNote::reset(); $db = freshDb(); PackageReader::$rows = [subRow(['customer_note' => '請放管理室'])]; runBatch(['dry_run' => true]);
+    check(CoreNote::$calls === [] && CoreNote::$notes === [], 'NT12 a dry run writes no note');
+    CoreNote::reset(); $db = freshDb(); runBatch();
+    check(CoreNote::$calls === [] && $noteCounts($db) === null, 'NT13 a package from an earlier version: nothing called, not counted');
 
     echo "Subscription importer: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

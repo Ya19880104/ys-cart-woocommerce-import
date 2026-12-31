@@ -17,7 +17,7 @@ namespace {
     define('ABSPATH', __DIR__ . '/');
     function current_time(string $kind): string { return '2026-12-15 14:00:00'; }
     function wp_json_encode(mixed $value, int $flags = 0): string|false { return json_encode($value, $flags); }
-    function as_enqueue_async_action(string $hook, array $args, string $group, bool $unique): int { $GLOBALS['queued'][] = [$hook, $args]; return 1; }
+    function as_enqueue_async_action(string $hook, array $args, string $group, bool $unique = false): int { $GLOBALS['queued'][] = [$hook, $args]; return 1; }
 
     final class JobDb {
         public string $prefix = 'wp_';

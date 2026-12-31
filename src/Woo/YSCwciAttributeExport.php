@@ -151,6 +151,49 @@ final class YSCwciAttributeExport
     }
 
     /**
+     * 0.9.1：規格屬性只留還有規格在用的選項（照寫出去的規格列比對，停用的規格也算在用；共用屬性的 option_slugs 一起拿掉）。
+     * 有規格列的那一項是空的（「任何」沒拆開）、或這個商品沒有任何規格時，那一項的選項全部照留。說明屬性不動。
+     *
+     * @param list<array<string, mixed>> $attributes 商品列的屬性
+     * @param list<array<string, mixed>> $rows       這個商品寫出去的規格列
+     * @return array{0: list<array<string, mixed>>, 1: list<array{name: string, options: list<string>}>} [留下的屬性, 拿掉的選項]
+     */
+    public static function usedOnly(array $attributes, array $rows): array
+    {
+        if ($rows === []) {
+            return [$attributes, []];
+        }
+        $unused = [];
+        foreach ($attributes as $n => $attribute) {
+            if (!is_array($attribute) || !($attribute['variation'] ?? false)) {
+                continue;
+            }
+            $name = (string)($attribute['name'] ?? '');
+            $used = [];
+            foreach ($rows as $row) {
+                $value = $row['attributes'][$name] ?? '';
+                if (!is_scalar($value) || (string)$value === '') {
+                    continue 2;
+                }
+                $used[(string)$value] = true;
+            }
+            $options = array_values(array_map('strval', (array)($attribute['options'] ?? [])));
+            $keep = array_keys(array_filter($options, static fn (string $option): bool => isset($used[$option])));
+            $dropped = array_values(array_diff_key($options, array_flip($keep)));
+            if ($dropped === []) {
+                continue;
+            }
+            $attributes[$n]['options'] = array_values(array_intersect_key($options, array_flip($keep)));
+            if (is_array($attribute['option_slugs'] ?? null)) {
+                $attributes[$n]['option_slugs'] = array_values(array_intersect_key(array_values($attribute['option_slugs']), array_flip($keep)));
+            }
+            $unused[] = ['name' => $name, 'options' => $dropped];
+        }
+
+        return [$attributes, $unused];
+    }
+
+    /**
      * 「任何」那幾項的選項組合（照屬性與選項的順序）；拆不了回 [[], 原因]：組合超過 EXPAND_MAX 個是 too_many，有一項沒有選項是 no_options。
      *
      * @param list<string> $any

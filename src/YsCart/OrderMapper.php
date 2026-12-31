@@ -124,30 +124,62 @@ final class OrderMapper
 
     /**
      * 訂單的帳單、收件地址欄位（billing_*、shipping_* 各 ADDRESS_FIELDS）。收件欄位空的照舊用帳單的；
-     * 收件地址換成 YS CART 放法、清掉 state 時，不再從帳單補 state；鄉鎮市區跟著縣市一起從帳單補。
-     * $taiwan＝false：舊版寫進訂單的值（同名欄位直接放），重匯時比對用。
+     * 縣市、鄉鎮這幾格（state、city、district）整組看：收件自己有任一格就全用收件的，都空白才整組用帳單的。
+     * $taiwan＝false：舊版寫進訂單的值（同名欄位直接放、逐格從帳單補），重匯時比對用。
      *
      * @return array<string, string>
      */
     public static function addressColumns(array $record, bool $taiwan = true): array
     {
-        $rawShipping = is_array($record['shipping'] ?? null) ? $record['shipping'] : [];
         $billing = self::mapAddress(is_array($record['billing'] ?? null) ? $record['billing'] : [], $taiwan);
-        $converted = $taiwan && in_array(self::addressCode($rawShipping)['code'], YSCwciTaiwanAddress::CONVERTED, true);
-        $shipping = self::mapAddress($rawShipping, $taiwan);
+        $shipping = self::mapAddress(is_array($record['shipping'] ?? null) ? $record['shipping'] : [], $taiwan);
         $columns = [];
         foreach (self::ADDRESS_FIELDS as $field) {
             $columns['billing_' . $field] = $billing[$field];
         }
+        // 收件自己的 state、city、district 有任一格有字：三格都用收件自己的（缺的留空，不拿帳單的縣市、鄉鎮補）；
+        // 三格都空白才整組用帳單的。舊版的放法（$taiwan＝false）照舊。
+        $ownPlace = $taiwan && ($shipping['state'] !== '' || $shipping['city'] !== '' || $shipping['district'] !== '');
         foreach (self::ADDRESS_FIELDS as $field) {
             $columns['shipping_' . $field] = match ($field) {
-                'state' => $shipping['state'] !== '' ? $shipping['state'] : ($converted ? '' : $billing['state']),
-                'district' => $shipping['district'] !== '' ? $shipping['district'] : ($shipping['city'] === '' ? $billing['district'] : ''),
+                'state' => $shipping['state'] !== '' || $ownPlace ? $shipping['state'] : $billing['state'],
+                'city' => $shipping['city'] !== '' || $ownPlace ? $shipping['city'] : $billing['city'],
+                'district' => $shipping['district'] !== '' || $ownPlace ? $shipping['district'] : $billing['district'],
                 default => $shipping[$field] !== '' ? $shipping[$field] : $billing[$field],
             };
         }
 
         return $columns;
+    }
+
+    /**
+     * 舊站續約單的記號（payment_detail 頂層鍵，值 true）：匯入自己的鍵，核心不讀。給分潤外掛（續約單不算業績）、
+     * 之後核心要辨認舊續約單時用。不寫 payment_detail.type、不寫帳期鍵（subscription_period_key）、不寫訂閱編號：
+     * 核心照那幾個把單當成新站的續約單（付款狀態轉換、還庫存、續約對帳與重試都換規則）。
+     */
+    public const RENEWAL_KEY = 'import_renewal';
+
+    /** 套件這一筆有沒有帶「是不是續約單」（較早版本匯出的沒有這個鍵：不動、不計）。 */
+    public static function carriesRenewal(array $record): bool
+    {
+        return array_key_exists('subscription_renewal', $record);
+    }
+
+    /**
+     * 照舊站加上或拿掉續約單記號（只動 RENEWAL_KEY 這一個鍵）；沒變就原樣回傳。
+     *
+     * @param array<string, mixed> $detail
+     * @return array<string, mixed>
+     */
+    public static function withRenewalMark(array $detail, bool $renewal): array
+    {
+        if ($renewal) {
+            $detail[self::RENEWAL_KEY] = true;
+        } else {
+            unset($detail[self::RENEWAL_KEY]);
+        }
+
+        return $detail;
     }
 
     /**
@@ -193,6 +225,9 @@ final class OrderMapper
             $status = YSCwciOrderImportPolicy::statusForAction($decision['action']);
         }
         $paymentDetail[YSCwciOrderImportPolicy::MARKER_KEY] = $status;
+        if (($record['subscription_renewal'] ?? null) === true) {
+            $paymentDetail = self::withRenewalMark($paymentDetail, true);
+        }
         $billing = self::mapAddress(is_array($record['billing'] ?? null) ? $record['billing'] : []);
         $shipping = self::mapAddress(is_array($record['shipping'] ?? null) ? $record['shipping'] : []);
         $address = self::addressColumns($record);
@@ -256,8 +291,9 @@ final class OrderMapper
      * 會被當成新站的續約單、照首單的推薦資料再回報一次給美安。以後要寫這一欄，先通知美安外掛那一邊。
      *
      * @param array<string, mixed>|null $options 選項快照（YSCwciLineOptions::build() 驗過、凍結好的），寫進 meta.options；null 不寫。
+     * @param string $imageUrl 品項圖片（OrderImporter 從新站商品或規格找到的）；空字串不帶這一欄，欄位維持預設。
      */
-    public static function mapItem(array $item, int $productId, ?int $variantId = null, ?array $options = null): array
+    public static function mapItem(array $item, int $productId, ?int $variantId = null, ?array $options = null, string $imageUrl = ''): array
     {
         $quantity = max(1, (int)($item['quantity'] ?? 1));
         $lineTotal = (float)($item['total'] ?? 0);
@@ -272,7 +308,7 @@ final class OrderMapper
             $meta['options'] = $options;
         }
 
-        return [
+        $row = [
             'product_id' => $productId,
             'variant_id' => $variantId ?: null,
             'product_title' => (string)($item['name'] ?? 'WooCommerce Item'),
@@ -284,6 +320,11 @@ final class OrderMapper
             'line_total' => $lineTotal,
             'meta' => $meta,
         ];
+        if ($imageUrl !== '') {
+            $row['image_url'] = $imageUrl;
+        }
+
+        return $row;
     }
 
     private static function mysqlDate(string $date): ?string
