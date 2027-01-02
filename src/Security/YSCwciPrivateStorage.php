@@ -138,6 +138,21 @@ final class YSCwciPrivateStorage
     }
 
     /**
+     * 網站對外的資料夾線索，給 YSCwciSitePaths 判斷某個檔案位置從網址讀不讀得到。
+     *
+     * @return array{content_dir: string, uploads_dir: string, site_url: string, document_roots: list<string>}
+     */
+    public function siteDirs(): array
+    {
+        return [
+            'content_dir' => $this->ctx['content_dir'],
+            'uploads_dir' => $this->ctx['uploads_basedir_raw'],
+            'site_url' => $this->ctx['site_url'],
+            'document_roots' => $this->ctx['document_roots'],
+        ];
+    }
+
+    /**
      * DOCUMENT_ROOT 只在網頁請求裡有。看到新的就記進 option（最多 4 筆），
      * CLI 與系統 cron 判斷「位置在不在網站讀得到的範圍」時一併套用。
      *

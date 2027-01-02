@@ -30,7 +30,8 @@ namespace {
     require $root . '/src/YsCart/YSCwciDeliveryTime.php';
     require $root . '/src/Subscriptions/YSCwciSubscriptionNote.php';
     require $root . '/src/Subscriptions/YSCwciSubscriptionImporter.php';
-    require $root . '/src/Subscriptions/YSCwciImportGate.php';
+    require $root . '/src/Subscriptions/YSCwciFirstPeriod.php';
+require $root . '/src/Subscriptions/YSCwciImportGate.php';
     $pass = 0; $fail = 0;
     function check(bool $ok, string $label): void { $ok ? ++$GLOBALS['pass'] : ++$GLOBALS['fail']; echo ($ok ? 'PASS ' : 'FAIL ') . $label . "\n"; }
     $has = method_exists(Gate::class, 'priorPaidPeriods') && method_exists(Gate::class, 'paidPeriods');

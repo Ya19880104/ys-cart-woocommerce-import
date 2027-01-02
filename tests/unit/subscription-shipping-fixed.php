@@ -119,8 +119,11 @@ namespace YangSheep\Ecommerce\Models {
         public static array $finds = [];
         /** when 0 or more, reads after that many (counted in $finds) throw: the first read works, a later one fails */
         public static int $findsBeforeThrow = -1;
+        /** runs before each read with its number (another request did something in between) */
+        public static ?\Closure $onFind = null;
         public static function find(int $id): ?object {
             self::$finds[] = $id;
+            if (self::$onFind !== null) { (self::$onFind)(count(self::$finds)); }
             if (self::$findThrows || (self::$findsBeforeThrow >= 0 && count(self::$finds) > self::$findsBeforeThrow)) { throw new \RuntimeException('find exploded SQLSTATE secret-detail'); }
             if (self::$findMissing) { return null; }
             $row = self::$rows[$id] ?? (object)['id' => $id, 'product_id' => 400, 'variant_id' => 410, 'fulfillment_contract_kind' => 'legacy', 'soft_deleted_at' => null];
@@ -143,9 +146,20 @@ namespace YangSheep\Ecommerce\Models {
         public static bool $updateRefuses = false;
         /** runs right after a write (the row changes again before the plugin reads it back) */
         public static ?\Closure $afterUpdate = null;
+        /** runs right before a write, with its number (another request finished first) */
+        public static ?\Closure $beforeUpdate = null;
+        /** the preimage each write was sent with (null: none) */
+        public static array $preflights = [];
+        /** With a preimage the core puts "still as it was read" for these columns into the same statement; another value: nothing is written. */
+        private const PREIMAGE = ['product_id', 'product_title', 'billing_period', 'billing_interval', 'amount', 'next_amount', 'initial_order_id', 'status', 'current_period_key'];
         public static function update(int $id, array $data, ?object $preflight = null): bool {
             self::$updates[] = [$id, $data];
+            self::$preflights[] = $preflight;
+            if (self::$beforeUpdate !== null) { (self::$beforeUpdate)(count(self::$updates)); }
             if (self::$updateRefuses || !isset(self::$rows[$id])) { return false; }
+            foreach ($preflight === null ? [] : self::PREIMAGE as $key) {
+                if (property_exists(self::$rows[$id], $key) && self::$rows[$id]->$key !== ($preflight->$key ?? null)) { return false; }
+            }
             foreach ($data as $key => $value) { self::$rows[$id]->$key = $value; }
             if (self::$afterUpdate !== null) { (self::$afterUpdate)($id); }
             return true;
@@ -302,7 +316,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciLineOptions.php',
-        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
+        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -341,7 +355,7 @@ namespace {
         $db->seed('order', '900', 9000);
         $db->seed('payment_token', '77', 55, ['last4' => '4242']);
         Sub::$created = []; Sub::$existing = null; Sub::$nextId = 700; Sub::$rows = []; Sub::$findThrows = false; Sub::$findMissing = false; Sub::$finds = []; Sub::$findsBeforeThrow = -1;
-        Sub::$updates = []; Sub::$updateRefuses = false; Sub::$afterUpdate = null;
+        Sub::$updates = []; Sub::$updateRefuses = false; Sub::$afterUpdate = null; Sub::$beforeUpdate = null; Sub::$onFind = null; Sub::$preflights = [];
         \YangSheep\Ecommerce\Services\Subscription\YSSubscriptionTrashService::$deletes = [];
         \YangSheep\Ecommerce\Services\Subscription\YSSubscriptionTrashService::$answer = null;
         Classifier::$calls = []; Classifier::$throw = false;
@@ -759,6 +773,75 @@ namespace {
     runBatch(['shipping_method_map' => SHIP_MAP], 42);
     check((lastReport($db)['message'] ?? '') === 'existing:source_next_payment_not_synced' && (extraOf($db)['next_payment_date'] ?? '') === '2026-12-12 10:30:00'
         && str_contains((string)(ctxOf($db)['next_step'] ?? ''), 'core_update_refused'), 'C6 a refused core write keeps the map date and blocks the row');
+    $said = (string)(ctxOf($db)['next_step'] ?? '');
+    check(str_contains($said, '再用「忽略已匯入」匯一次會再試一次') && str_contains($said, '還是改不成，請到 YS CART 後台的訂閱詳情頁「修改下次扣款時間」改成 2026-12-19 10:30:00') && (extraOf($db)['source_sync']['state'] ?? '') === 'blocked'
+        && jobErrors($db) === 1, 'C6 the step says what to do next: import again, then set the date on the subscription page: ' . $said);
+
+    // C6b: the store releases with the date it sees (12-12) while the rerun is about to move it to 12-19.
+    $toLate = static function (array $over = []) use ($seedBound, $coreRow, $lockOk): BindDb {
+        $db = freshDb([subRow($over + ['schedule' => ['next_payment' => '2026-12-19T02:30:00+00:00']])]);
+        $seedBound($db, $lockOk + ['next_payment_date' => '2026-12-12 10:30:00', 'source_next_payment_date' => '2026-12-12 10:30:00']);
+        $coreRow('suspended', '2026-12-12 10:30:00'); Fix::$fixed[701] = '160.00';
+        return $db;
+    };
+    $releaseNow = static function (): bool {
+        $row = Sub::$rows[701];
+        if ($row->status !== 'suspended' || $row->next_payment_date !== '2026-12-12 10:30:00') { return false; }
+        $row->status = 'active'; $row->hold_reason = null; $row->pause_source = null;
+        return true;
+    };
+    $db = $toLate(); $mapBefore = extraOf($db); $sent = -1;
+    Sub::$beforeUpdate = static function () use ($releaseNow, &$sent): void { $releaseNow(); $sent = count(Gate::$binds); };
+    runBatch(['shipping_method_map' => SHIP_MAP], 42);
+    $said = (string)(ctxOf($db)['next_step'] ?? '');
+    check(Sub::$rows[701]->status === 'active' && Sub::$rows[701]->next_payment_date === '2026-12-12 10:30:00', 'C6b released right before the write: the date of the released subscription is not changed');
+    check((lastReport($db)['message'] ?? '') === 'existing:released_kept' && str_contains($said, '已不在匯入閘門（已放行') && str_contains($said, '這次沒有改') && !str_contains($said, '不能放行'),
+        'C6b the report says it was released and nothing was changed: ' . $said);
+    check(str_contains($said, '舊站的下次扣款日是 2026-12-19 10:30:00，新站的是 2026-12-12 10:30:00') && str_contains($said, '舊站已經扣過 2026-12-12 10:30:00 那一期的，就用「修改下次扣款時間」把新站的日期改成下一期')
+        && preg_match('/可能|不確定/u', $said) === 0 && jobErrors($db) === 1, 'C6b the two dates differ: both are written with what to do, and the row counts as one to look at: ' . jobErrors($db) . ' ' . $said);
+    check(extraOf($db) === $mapBefore && $syncBlocker(extraOf($db)) === null && Fix::$sets === [] && count(Gate::$binds) === $sent, 'C6b the map does not say it is blocked, nothing is sent after the release');
+    // C6b2: the store set the date of the old site itself and released, right before the write: both dates are the same, nothing to look at.
+    $db = $toLate(); Sub::$beforeUpdate = static function () use ($releaseNow): void { if ($releaseNow()) { Sub::$rows[701]->next_payment_date = '2026-12-19 10:30:00'; } };
+    runBatch(['shipping_method_map' => SHIP_MAP], 42);
+    $said = (string)(ctxOf($db)['next_step'] ?? '');
+    check((lastReport($db)['message'] ?? '') === 'existing:released_kept' && Sub::$rows[701]->status === 'active' && jobErrors($db) === 0
+        && $said === '這筆已不在匯入閘門（已放行，或已在新站改過狀態），這次沒有改它的收件資料、續約運費與下次扣款日。要改請到 YS CART 後台的訂閱詳情頁。',
+        'C6b2 the two dates are the same: the usual sentence, not counted: ' . jobErrors($db) . ' ' . $said);
+    // C6c: nothing was written and the row cannot be read after that: this is not "released".
+    $db = $toLate(); Sub::$beforeUpdate = static function (): void { Sub::$updateRefuses = true; Sub::$findThrows = true; };
+    runBatch(['shipping_method_map' => SHIP_MAP], 42);
+    check((lastReport($db)['message'] ?? '') === 'existing:source_next_payment_not_synced' && (extraOf($db)['source_sync']['state'] ?? '') === 'blocked' && jobErrors($db) === 1
+        && str_contains((string)(ctxOf($db)['next_step'] ?? ''), '沒能改') && !str_contains(dump($db), 'secret-detail'), 'C6c the row cannot be read again: reported as not changed and blocked, never as released');
+    // C6d: written, and only then no longer held: the date did change, so the report must not say it was left alone.
+    $db = $toLate(); Sub::$afterUpdate = static function (int $id): void { Sub::$rows[$id]->status = 'active'; Sub::$rows[$id]->pause_source = null; Sub::$rows[$id]->hold_reason = null; };
+    runBatch(['shipping_method_map' => SHIP_MAP], 42);
+    check((lastReport($db)['message'] ?? '') === 'existing:source_next_payment_not_synced', 'C6d a date that was written is not reported as left alone');
+    // C6e: on hold at the source: the released row is not told to check the source site before releasing.
+    $db = $toLate(['status' => 'on-hold']); Sub::$beforeUpdate = static function () use ($releaseNow): void { $releaseNow(); };
+    runBatch(['shipping_method_map' => SHIP_MAP], 42);
+    check((lastReport($db)['message'] ?? '') === 'existing:released_kept', 'C6e on hold at the source and released right before the write: ' . (string)(lastReport($db)['message'] ?? ''));
+    // C6f: rebuilt first, then released before the date was written: the report keeps saying it was rebuilt.
+    $db = $toLate(['items' => [['quantity' => 2, 'subtotal' => '1200', 'total' => '1200']], 'totals' => ['total' => '1360']]);
+    foreach (['quantity' => 1, 'amount' => '600.00', 'next_amount' => '600.00', 'card_id' => 55, 'gateway_id' => 'ys_ec_tappay_credit', 'renewal_payment_mode' => 'automatic', 'end_date' => null] as $k => $v) { Sub::$rows[701]->$k = $v; }
+    Sub::$beforeUpdate = static function (int $n) use ($releaseNow): void { if ($n === 2) { $releaseNow(); } };
+    runBatch(['shipping_method_map' => SHIP_MAP, 'rebuild_subscriptions' => [701]], 42);
+    check((lastReport($db)['message'] ?? '') === 'existing:released_kept:rebuilt' && (ctxOf($db)['rebuild'] ?? '') === 'rebuilt' && Sub::$rows[701]->next_payment_date === '2026-12-12 10:30:00',
+        'C6f rebuilt, then released before the date was written: both are said: ' . (string)(lastReport($db)['message'] ?? ''));
+    // C6g: the release lands before any one of the reads of the rerun: the date it was released with stays, the report never says it cannot be released.
+    $wrong = []; $hits = 0; $missed = 0;
+    for ($at = 1; $at <= 60; $at++) {
+        $db = $toLate(); $hit = false;
+        Sub::$onFind = static function (int $n) use ($at, $releaseNow, &$hit): void { if ($n === $at) { $hit = $releaseNow(); } };
+        runBatch(['shipping_method_map' => SHIP_MAP], 42);
+        Sub::$onFind = null;
+        if (count(Sub::$finds) < $at) { break; }
+        $said = (string)(lastReport($db)['message'] ?? '') . (string)(ctxOf($db)['next_step'] ?? '') . (string)(ctxOf($db)['sync_note'] ?? '');
+        $hit ? ++$hits : ++$missed;
+        $fine = $hit ? Sub::$rows[701]->next_payment_date === '2026-12-12 10:30:00' && str_starts_with($said, 'existing:released_kept') && !str_contains($said, '不能放行') && $syncBlocker(extraOf($db)) === null
+            : Sub::$rows[701]->next_payment_date === '2026-12-19 10:30:00' && (extraOf($db)['next_payment_date'] ?? '') === '2026-12-19 10:30:00' && str_contains($said, ':next_payment_synced');
+        if (!$fine) { $wrong[] = $at . ($hit ? ' released ' : ' held ') . Sub::$rows[701]->next_payment_date . ' ' . substr($said, 0, 60); }
+    }
+    check($wrong === [] && $hits >= 3 && $missed >= 1, "C6g a release before any read of the rerun ({$hits} released, {$missed} moved first): the report and the row agree: " . implode(' / ', $wrong));
     // C7: on-hold at the source now (a renewal failed there): kept in the gate, the map records the status.
     $db = freshDb([subRow(['status' => 'on-hold'])]); $seedBound($db, $lockOk); $coreRow('suspended'); Fix::$fixed[701] = '160.00';
     runBatch();
@@ -1151,6 +1234,13 @@ namespace {
     check(GateAdapter::moveNextPayment(701, '2026-12-12 10:30:00', '2026-12-19 10:30:00') === ['moved' => false, 'code' => 'read_back_mismatch'],
         'H6 a row released at the moment of the write is not reported as moved');
     Sub::$afterUpdate = null;
+    $coreRow('suspended', '2026-12-12 10:30:00'); Sub::$preflights = [];
+    check(GateAdapter::moveNextPayment(701, '2026-12-12 10:30:00', '2026-12-19 10:30:00') === ['moved' => true, 'code' => 'next_payment_moved']
+        && is_object(Sub::$preflights[0] ?? null) && Sub::$preflights[0]->status === 'suspended' && Sub::$preflights[0]->next_payment_date === '2026-12-12 10:30:00', 'H6b the write carries the row as it was read');
+    $coreRow('suspended', '2026-12-12 10:30:00'); Sub::$beforeUpdate = static function (): void { Sub::$rows[701]->status = 'active'; Sub::$rows[701]->pause_source = null; Sub::$rows[701]->hold_reason = null; };
+    check(GateAdapter::moveNextPayment(701, '2026-12-12 10:30:00', '2026-12-19 10:30:00') === ['moved' => false, 'code' => 'core_update_refused'] && Sub::$rows[701]->next_payment_date === '2026-12-12 10:30:00',
+        'H6c a row released right before the write is not changed');
+    Sub::$beforeUpdate = null;
     // H7: the store already set the old-site date on the new site: nothing is written, the map follows and the row is not blocked.
     $db = freshDb([subRow(['schedule' => ['next_payment' => '2026-12-19T02:30:00+00:00']])]);
     $seedBound($db, $lockOk + ['next_payment_date' => '2026-12-12 10:30:00', 'source_next_payment_date' => '2026-12-12 10:30:00']);

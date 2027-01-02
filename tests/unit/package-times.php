@@ -70,7 +70,7 @@ namespace {
         && str_contains($body, "['warning' => \$warning]"), 'PW1 the import job answer carries the warning for an older subscription package');
     check(str_contains($ctrl, 'YSCwciPackageTimes::olderWarning($fingerprint,'), 'PW2 the warning comes from the package times');
     $js = (string)file_get_contents($root . '/assets/js/admin.js');
-    check(substr_count($js, 'job?.warning') === 1 && substr_count($js, 'importJob?.warning') === 1, 'PW3 both admin import paths show the warning');
+    check(str_contains($js, "item.note = importJob.warning ? String(importJob.warning) : '';") && str_contains($js, '[item.note, item.closing].filter(Boolean)'), 'PW3 the admin page shows the warning on the row of that data');
     $runner = (string)file_get_contents($root . '/src/Jobs/JobRunner.php');
     check((bool)preg_match("/\\\$job->entity === 'subscriptions'\s*\? \['subscription_statuses' => \\\\YangSheep\\\\YsCartWooImport\\\\Woo\\\\YSCwciSubscriptionExporter::statuses\(\\\$options\)\] : \[\]/", $runner)
         && str_contains($runner, '] + $subscriptionStatuses);'), 'PW4 a subscription package manifest says which statuses it holds');

@@ -126,6 +126,34 @@ check(!has_filter('pre_get_table_charset'), 'R5 the charset check is back on for
 check($refusesRaw(), 'R6 after the restore the stock wpdb still refuses a hand-written INSERT with Chinese into the live table');
 fclose($dump);
 
+// 0.9.2: when wpdb itself refuses a statement (it never reaches the database, so there is no MySQL error number), the
+// error log names the table of that statement and gives wpdb's own sentence; no row data goes in. A filter that runs
+// after the plugin's makes wpdb read the staging tables as ascii again, as a site plugin could.
+\YangSheep\YsCartWooImport\Database\TableMaker::createTables();
+$errors = \YangSheep\YsCartWooImport\Database\TableMaker::errorsTable();
+$lastId = (int)$wpdb->get_var("SELECT COALESCE(MAX(id), 0) FROM `{$errors}`");
+$dump = fopen('php://temp/maxmemory:67108864', 'w+b');
+(new SqlBackupManager())->streamTo($dump);
+rewind($dump);
+$before = ys_cwci_it_snapshot($wpdb);
+$forceAscii = static fn ($charset, $name) => is_string($name) && str_contains(strtolower($name), 'ysrt_') ? 'ascii' : $charset;
+add_filter('pre_get_table_charset', $forceAscii, 20, 2);
+$done = $restore($dump);
+remove_filter('pre_get_table_charset', $forceAscii, 20);
+fclose($dump);
+$logged = (array)$wpdb->get_col($wpdb->prepare("SELECT message FROM `{$errors}` WHERE id > %d AND entity = %s ORDER BY id", $lastId, 'backup_restore'));
+$line = (string)($logged[0] ?? '');
+check(!$done['ok'] && str_contains($done['db'], 'invalid data'), 'L1 wpdb refuses the staging INSERT (the cause is reproduced)');
+$refusedSentence = defined(SqlBackupManager::class . '::LOG_WPDB_REFUSED') ? (string)constant(SqlBackupManager::class . '::LOG_WPDB_REFUSED') : '(no such sentence)';
+check(count($logged) === 1 && str_starts_with($line, $refusedSentence),
+    'L2 one log row, with the sentence for a statement wpdb refused' . ($line === '' ? '' : ' (' . $line . ')'));
+check(str_contains($line, '原因：WordPress database error: Could not perform query because it contains invalid data.')
+    && preg_match('/資料表：' . preg_quote($wpdb->prefix, '/') . '[a-z_]+\z/', $line) === 1 && !str_contains($line, 'ysrt_'),
+    'L3 the row gives wpdb\'s sentence and the real table name (not the staging name)');
+check(!str_contains($line, '收到') && !str_contains($line, '選項') && !str_contains($line, '😀') && !str_contains($line, 'quote'), 'L4 no row data goes into the log');
+check(ys_cwci_it_snapshot($wpdb) === $before && $leftovers() === 0 && !has_filter('pre_get_table_charset'),
+    'L5 the live tables are as they were, no staging table is left, the charset check is back on');
+
 // A backup downloaded with 0.9.0 (made from the same fixture by the evidence tool) restores with this tree.
 if ($oldBackup !== '') {
     $seededAgain = ys_cwci_it_seed($wpdb) === 4 ? ys_cwci_it_snapshot($wpdb) : [];

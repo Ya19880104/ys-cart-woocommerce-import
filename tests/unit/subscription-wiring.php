@@ -90,6 +90,9 @@ namespace {
     check(str_contains($plugin, "add_filter(YSCwciImportGate::RELEASE_BLOCKERS_FILTER, [YSCwciImportGate::class, 'releaseBlockers'], 10, 3);")
         && str_contains((string)file_get_contents($root . '/src/Subscriptions/YSCwciImportGate.php'), "public const RELEASE_BLOCKERS_FILTER = 'ys_ec_subscription_import_release_blockers';"),
         'WS3 the plugin answers the core release check with three arguments');
+    $screen = (string)@file_get_contents($root . '/src/Admin/YSCwciReleaseScreen.php');
+    check(preg_match('/^\s+YSCwciReleaseScreen::register\(\);/m', $plugin) === 1 && str_contains($screen, "add_action('admin_init', [self::class, 'beforeRelease']);")
+        && str_contains($screen, "add_action('admin_footer', [self::class, 'note']);"), 'WS3b the plugin is there before the release form of the subscription page is handled, and prints its note on that page');
 
     // No text tells the shop to edit the renewal shipping in the core admin: nothing there can.
     foreach (['README.md', 'src/Subscriptions/YSCwciImportGate.php', 'src/Cli/YSCwciTokenCommand.php', 'templates/admin/app.php'] as $file) {

@@ -23,6 +23,9 @@ final class YSCwciMigrationFields
     public const STORE_NAME_MAX = 100;
     public const STORE_ADDRESS_MAX = 255;
 
+    /** 欄位摘要：首期還沒滿一期就要扣款的訂閱（YSCwciFirstPeriod）三類各幾筆；沒有也寫。 */
+    public const FIRST_PERIOD = 'first_period';
+
     private const FIELD_LABELS = [
         'password' => '會員密碼',
         'birthday' => '生日',
@@ -62,6 +65,7 @@ final class YSCwciMigrationFields
         'product_fields' => '商品欄位的匯入紀錄（比對新站改過的欄位用）',
         'variant_fields' => '規格欄位的匯入紀錄（比對新站改過的欄位用）',
         'category_fields' => '分類欄位的匯入紀錄（比對新站改過的欄位用）',
+        'member_tier' => '會員的累積消費、訂單數與會員等級（以會員計；新站的累積取舊站的累積和匯入的舊訂單兩者較大的，不會重複計算；不寄信、不發升級禮與購物金）',
     ];
 
     /** 「沒有寫入」這幾個欄位改用比較貼切的說法。 */
@@ -77,6 +81,7 @@ final class YSCwciMigrationFields
         'order_source_birthday' => '沒有記下',
         'customer_role' => '沒有加上角色',
         'subscription_address_layout' => '要到新站改',
+        'member_tier' => '沒有全部帶入',
     ];
 
     /** 各欄位只是事實、不算「沒有寫入」的代碼：來源資料齊全、不用出貨、已在核心補好、運費比較。只用在列出的欄位。 */
@@ -109,6 +114,7 @@ final class YSCwciMigrationFields
         'product_visibility' => ['imported_hidden'],
         'product_fields' => ['no_record'],
         'variant_fields' => ['no_record'],
+        'member_tier' => ['unchanged', 'member_already'],
     ];
 
     /** 訂閱收件資料綁定：核心拒絕時的代碼不一一列標籤，統一這一句（訊息在該筆報告）。 */
@@ -259,6 +265,13 @@ final class YSCwciMigrationFields
         'role_not_brought' => '有舊站角色沒加上（新站沒有這個角色，或權限比一般顧客多），照一般顧客建立（清單見下面）',
         'bound_old_layout' => '舊版綁的收件資料，縣市欄放的是鄉鎮（清單見下面）',
         'recipient_city_missing' => '收件地址拆不出縣市（新站宅配要有縣市），沒有綁收件資料（訂閱編號與下一步見下面）',
+        // 0.9.2 會員的累積消費與會員等級（YSCwciMemberTier）。
+        'member_old_package' => '套件是較早的版本匯出的，沒有這幾項（在舊站把匯出外掛更新到這一版、重新匯出會員，再用「忽略已匯入」匯一次就會補）',
+        'member_core_missing' => '這個 YS CART 核心版本還不能帶這幾項（核心 3.0.7 起）；更新核心後用「忽略已匯入」再匯一次會員就會補',
+        'member_not_ready' => '核心的會員欄位還沒補好（網站的下一個請求會自動補）；補好後用「忽略已匯入」再匯一次會員就會補',
+        'member_already' => '之前已經帶過，這次沒有再寫（同一個舊站要更新成現在的數字，請選「覆蓋已匯入」；另一個舊站先帶過的，保留先匯的那一站）',
+        'member_partial' => '有的項目沒有帶入（會員編號與原因見下面的清單）',
+        'member_failed' => '都沒有帶入（會員編號與原因見下面的清單）',
     ];
 
     /** 報告最後的清單（YSCwciFieldReport::listId()）：一張一句，%1$d 是筆數、%2$s 是編號。 */
@@ -273,6 +286,9 @@ final class YSCwciMigrationFields
         'role_not_on_new_site' => '新站沒有這個角色、照一般顧客建立的會員（%1$d 位，「角色 #舊站會員編號」）：%2$s。匯入不會自動建角色；要用這個角色，請在新站建好角色後自己加上。',
         'role_more_capabilities' => '新站的這個角色權限比一般顧客多（例如能進後台），沒有加上、照一般顧客建立的會員（%1$d 位，「角色 #舊站會員編號」）：%2$s。',
         'recipient_city_missing' => '收件地址拆不出縣市、沒有綁收件資料的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。下一步：到舊站把收件地址補上縣市與鄉鎮市區，重新匯出訂閱，再用「忽略已匯入」匯一次就會綁定。',
+        'first_period_same_time' => '下次扣款時間和開始日差不到 1 分鐘的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。首期已經付清，新站的下次扣款時間最早只能排在開始日滿 1 天，所以這幾筆改成開始日＋1 天；金額不變，只扣一次。實際哪一天扣款，照新站訂閱設定的「續約訂單產生時機」與「自動扣款延遲」，每一筆寫在訂閱頁「放行」的上方。',
+        'first_period_under_day' => '下次扣款時間離開始日不到 1 天的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。首期已經付清，新站的下次扣款時間最早只能排在開始日滿 1 天，所以這幾筆改成開始日＋1 天，比舊站晚；金額不變，只扣一次。實際哪一天扣款，照新站訂閱設定的「續約訂單產生時機」與「自動扣款延遲」，每一筆寫在訂閱頁「放行」的上方。',
+        'first_period_short' => '下次扣款時間離開始日 1 天以上、還沒滿一期的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。新站照舊站的日期，沒有改，只扣一次。實際哪一天扣款，照新站訂閱設定的「續約訂單產生時機」與「自動扣款延遲」，每一筆寫在訂閱頁「放行」的上方。',
         'subscription_note_too_long' => '顧客備註超過 500 字、沒有帶過來的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。新站不會自動截短，請到新站訂閱頁自己補上。',
         'tw_not_converted_subscription' => '台灣地址沒有換成新站欄位、照原樣綁收件資料的訂閱（%1$d 筆，舊站訂閱編號）：%2$s。核心不讓匯入改已綁好的收件資料，請到新站訂閱頁看過這幾筆的縣市、鄉鎮市區。',
         'guest_customer_filled' => '覆蓋時補上姓名、地址的訪客會員（舊版從訂單建的會員姓名與地址是空的；%1$d 張訂單的買家，舊站訂單編號）：%2$s。',
@@ -321,7 +337,36 @@ final class YSCwciMigrationFields
         'product_sort_negative' => '舊站排序是負數的商品（%1$d 個，舊站編號）：%2$s。新站的排序最小是 0，這些商品匯成 0。',
         'product_old_slugs' => '在舊站換過網址的商品（%1$d 個舊網址，「新站商品編號：舊代稱 → 現在的代稱」）：%2$s。舊網址不會自動轉到新網址；要轉請在轉址外掛自己加。',
         'product_options_unused' => '舊站沒有規格在用、沒有帶進新站的選項（%1$d 個商品，「舊站編號：屬性 選項」）：%2$s。這些選項帶過去會在商品頁顯示成缺貨；要賣請到新站商品的規格屬性自己加上，再建規格。',
+        // 0.9.2 會員的累積消費與會員等級（YSCwciMemberTier::LISTS）。
+        'member_schema_not_ready' => '核心的會員欄位還沒補好、累積消費與等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。網站的下一個請求會自動補欄，補好後用「忽略已匯入」再匯一次會員就會補。',
+        'member_customer_not_found' => '核心找不到這位會員、累積消費與等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。請用「忽略已匯入」再匯一次會員。',
+        'member_amount_invalid' => '累積消費新站不收、沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。累積消費要是 0 以上的數字，小數位數照新站的幣別（台幣是整數）；這幾位的累積照新站的訂單算。',
+        'member_count_invalid' => '訂單數新站不收、沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。訂單數要是 0 以上的整數；這幾位的訂單數照新站的訂單算。',
+        'member_tier_not_found' => '舊站的會員等級在新站找不到、等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。請到「會員等級」建立和舊站同名（或同代號）的等級，再用「忽略已匯入」匯一次會員就會補上等級（姓名、電話、地址等其他資料不動）。',
+        'member_tier_ambiguous' => '新站有好幾個同名的會員等級、分不出是哪一個，等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。請把新站的等級改成不同的名稱，再用「忽略已匯入」匯一次會員就會補上等級（其他資料不動）。',
+        'member_tier_inactive' => '舊站的會員等級在新站沒有啟用、等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。要帶就先啟用那個等級，再用「忽略已匯入」匯一次會員就會補上等級（其他資料不動）。',
+        'member_expiry_invalid' => '等級到期日認不得、等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。到期日要是 2026-12-31 或 2026-12-31 23:59:59 這種寫法；請看匯出時「等級到期日的欄位」填的是不是到期日；改好後重新匯出會員，用「忽略已匯入」匯一次就會補上等級。',
+        'member_expiry_past' => '等級到期日已經過了、等級沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。',
+        'member_expiry_without_tier' => '有等級到期日、沒有會員等級，到期日沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。請看匯出時「會員等級的欄位」有沒有填對；改好後重新匯出會員，用「忽略已匯入」匯一次就會補上等級。',
+        'member_write_failed' => '累積消費或會員等級沒有存進資料庫的會員（%1$d 位，舊站會員編號）：%2$s。用這次同一種方式（同樣選「覆蓋已匯入」或「忽略已匯入」）再匯一次會員就會補上（累積不會重複計算）。',
+        'member_tier_manual_kept' => '等級在新站手動改過、匯入沒有改的會員（%1$d 位，舊站會員編號）：%2$s。',
+        'member_tier_site_kept' => '在新站已經升級、續約或降級過，匯入沒有改等級的會員（%1$d 位，舊站會員編號）：%2$s。舊站的等級比較高、或同一級但到期日比較晚的才會照舊站改。',
+        'member_expiry_ignored_permanent' => '舊站的等級在新站是永久的、到期日沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。',
+        'member_problem_other' => '累積消費或會員等級有其他原因沒有帶入的會員（%1$d 位，舊站會員編號）：%2$s。',
+        'member_tier_expiring' => '這次帶入的等級快到期、還沒達到續約門檻的會員（%1$d 位，舊站會員編號）：%2$s。「會員等級即將到期」信開著的話，網站的每日排程會寄給他們；不要寄就先到 Email 管理關掉這封信。',
+        'member_tier_expires_today' => '這次帶入的等級今天就到期的會員（%1$d 位，舊站會員編號）：%2$s。到期後照等級的續約規則續約或降級。',
+        // 0.9.2 同一個網站匯入第二個來源（YSCwciOtherSource）。
+        'product_renamed_other_source' => '貨號或網址代稱和另一個來源的商品相同、這次另外建立的商品（%1$d 個，「舊站編號：改了哪一項」）：%2$s。兩邊的商品分開，相同的那一項後面加了來源記號；要換成別的貨號或網址代稱，請到新站商品頁改。',
+        'customer_other_source' => '另一個來源已經匯入過、這次用同一個 Email 對到的會員（%1$d 位，舊站會員編號）：%2$s。兩邊是同一位會員：名稱、電話、地址和已經帶過的累積消費、等級照新站現在的，沒有換成這個來源的。',
     ];
+
+    /**
+     * 叫店家用「覆蓋已匯入」再匯商品的清單，句尾都接 OVERWRITE_STOCK：「覆蓋已匯入」把整份套件的商品照舊站重寫，庫存也是。
+     * 訂單、會員的覆蓋不動商品庫存，不接；variant_split_left_in_skip 的句子裡已經寫了。
+     */
+    private const OVERWRITE_LISTS = ['variant_price_missing', 'variant_not_for_sale', 'product_price_missing', 'price_negative', 'price_negative_variant',
+        'categories_not_in_package', 'categories_unreadable', 'category_import_failed', 'variant_expand_no_options', 'product_options_renamed', 'product_attributes_old_package'];
+    private const OVERWRITE_STOCK = '已經開賣的網站不要用「覆蓋已匯入」：所有商品的庫存會改回舊站的數字。';
 
     /**
      * 報告最後一張清單的句子。$more：超過清單上限沒列出的筆數。$listed：整張清單列了幾個
@@ -333,8 +378,9 @@ final class YSCwciMigrationFields
     {
         $count = ($listed ?? count($ids)) + max(0, $more);
         $text = sprintf(self::LIST_SENTENCES[$list] ?? ($list . '（%1$d 筆）：%2$s。'), $count, implode('、', $ids));
+        $text .= $more > 0 ? sprintf('（另有 %d 筆沒列出）', $more) : '';
 
-        return $more > 0 ? $text . sprintf('（另有 %d 筆沒列出）', $more) : $text;
+        return in_array($list, self::OVERWRITE_LISTS, true) ? $text . self::OVERWRITE_STOCK : $text;
     }
 
     /**
@@ -582,6 +628,13 @@ final class YSCwciMigrationFields
      */
     public static function summary(string $field, array $counts): string
     {
+        if ($field === self::FIRST_PERIOD) {
+            // 三類都寫筆數（0 也寫）：放行前要看的精確數字。
+            return sprintf('首期還沒滿一期就要扣下一次的訂閱（舊站把日期改早；以還沒放行的計）：和開始日差不到 1 分鐘 %d 筆、離開始日不到 1 天 %d 筆、1 天以上 %d 筆。',
+                ...$found = [(int)($counts['same_time'] ?? 0), (int)($counts['under_day'] ?? 0), (int)($counts['short'] ?? 0)])
+                . (array_sum($found) > 0 ? '不到 1 天的改成開始日＋1 天扣款，1 天以上的照舊站的時間；是哪幾筆看下面的清單。' : '')
+                . (($counts['blocked'] ?? 0) > 0 ? sprintf('另有 %d 筆也是這種，但這次因為別的原因不能匯入，沒有算在裡面；原因處理好、再檢查一次就會分到上面三類。', (int)$counts['blocked']) : '');
+        }
         $label = self::FIELD_LABELS[$field] ?? $field;
         $parts = [];
         foreach (['imported', 'missing'] as $lead) {

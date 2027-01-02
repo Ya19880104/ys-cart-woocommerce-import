@@ -162,6 +162,7 @@ namespace YangSheep\YsCartWooImport\Packages {
 namespace YangSheep\YsCartWooImport\Database {
     final class YSCwciSourceGuard {
         public static function refusal(string $fingerprint, array $options): ?array { return null; }
+        public static function withAgreed(string $fingerprint, array $options): array { return $options; }
     }
 }
 

@@ -182,6 +182,13 @@ final class RestController
             'permission_callback' => [Permission::class, 'databaseAdmin'],
         ]);
 
+        // 下載備份與還原的錯誤紀錄（最近幾筆，只讀）。
+        register_rest_route($namespace, $prefix . '/backups/errors', [
+            'methods' => 'GET',
+            'callback' => [new BackupController(), 'errorLog'],
+            'permission_callback' => [Permission::class, 'databaseAdmin'],
+        ]);
+
         // 0.8.0：搬站檔案的存放位置（狀態、重新檢查、舊目錄全部刪除）
         register_rest_route($namespace, $prefix . '/storage/status', [
             'methods' => 'GET',

@@ -17,10 +17,8 @@ use YangSheep\YsCartWooImport\YsCart\YSCwciMeianCarry;
 
 final class JobController
 {
-    /** export/import 支援的 entity（對齊 JobRunner::dispatch 的 match 分支），含訂閱 subscriptions。 */
-    private const SUPPORTED_ENTITIES = ['customers', 'products', 'orders', 'subscriptions'];
-    /** 只能匯出的 entity：優惠券的匯入要等 YS CART 核心的優惠券建立介面。 */
-    private const EXPORT_ONLY_ENTITIES = ['coupons'];
+    /** 可以匯入的 entity（對齊 JobRunner::dispatch 的 match 分支）。優惠券要 YS CART 3.0.7 以上，比較舊時由匯入工作在報告說明。 */
+    private const SUPPORTED_ENTITIES = ['customers', 'products', 'orders', 'subscriptions', 'coupons'];
     /** 可以匯出的 entity（後台匯出按鈕與 WP-CLI export 共用）。 */
     public const EXPORT_ENTITIES = ['customers', 'products', 'orders', 'subscriptions', 'coupons'];
 
@@ -60,13 +58,6 @@ final class JobController
     public function createImportJob($request)
     {
         $entity = sanitize_key((string)($request['entity'] ?? 'orders'));
-        if (in_array($entity, self::EXPORT_ONLY_ENTITIES, true)) {
-            return new \WP_Error(
-                'ys_cwci_coupon_import_pending',
-                __('優惠券這一版只匯出：匯入要等 YS CART 核心提供建立優惠券與使用紀錄的介面，套件裡的 coupons.jsonl 先保留。', 'ys-cart-woocommerce-import'),
-                ['status' => 409]
-            );
-        }
         if (!in_array($entity, self::SUPPORTED_ENTITIES, true)) {
             return $this->invalidEntityError($entity);
         }
@@ -141,7 +132,8 @@ final class JobController
         // 訂閱匯入：乾跑、付款方式對應；訂單匯入：歷史未付單取消。只收白名單值。
         $options = YSCwciImportOptions::sanitize($entity, $options);
 
-        // 站上有別的來源站的匯入紀錄就不建工作（同一份資料會建成兩份）；帶 allow_other_source 才繼續。
+        // 站上有別的來源站的匯入紀錄就不建工作（同一份資料會建成兩份）；帶 allow_other_source 才繼續。店家答應過的來源不再問。
+        $options = YSCwciSourceGuard::withAgreed((string)($options['source_fingerprint'] ?? ''), $options);
         $refusal = YSCwciSourceGuard::refusal((string)($options['source_fingerprint'] ?? ''), $options);
         if ($refusal !== null) {
             return new \WP_Error('ys_cwci_' . $refusal['code'], $refusal['message'], ['status' => 409]);
@@ -284,7 +276,7 @@ final class JobController
     }
 
     /**
-     * 匯入報告／錯誤。每一列多一個 text：店家看得懂的一句話（YSCwciReportText，不寫客戶個資）。
+     * 匯入報告／錯誤。每一列多一個 text：店家看得懂的一句話（YSCwciReportText，不寫客戶個資）；點開才列編號的清單另帶 folded（一句與編號）。
      * 帶 page 時回 {rows, total, page, pages, per_page}，一頁 ErrorRepository::PAGE_SIZE 列；沒帶 page 照舊回前 200 列的清單。
      */
     public function getErrors($request): array
@@ -296,7 +288,9 @@ final class JobController
         $rows = array_map(static function (object|array $row): array {
             $row = (array)$row;
             $row['text'] = YSCwciReportText::line($row);
-            return $row;
+            $folded = YSCwciReportText::folded($row);
+
+            return $folded === null ? $row : $row + ['folded' => $folded];
         }, $rows);
         if ($page === 0) {
             return $rows;

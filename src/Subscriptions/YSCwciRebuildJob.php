@@ -63,6 +63,7 @@ final class YSCwciRebuildJob
         if (($next['rebuild_subscriptions'] ?? []) === []) {
             return self::refused('job_not_created', 'Give YS CART subscription ids (ys_id in the import report).');
         }
+        $next = YSCwciSourceGuard::withAgreed((string)($next['source_fingerprint'] ?? ''), $next);
         $refusal = YSCwciSourceGuard::refusal((string)($next['source_fingerprint'] ?? ''), $next);
         if ($refusal !== null) {
             return self::refused('source_refused', $refusal['message']);

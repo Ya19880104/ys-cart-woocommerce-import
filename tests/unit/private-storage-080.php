@@ -2220,7 +2220,7 @@ namespace {
         $logged = implode("\n", array_map(static fn (array $row): string => (string)($row['message'] ?? ''), $w->inserted['wp_ys_wc_migration_errors'] ?? []));
         return !$r['ok'] && $w->tables === $live && $w->stagingTables() === []
             && !str_contains($r['error'], 'secret_internal_table') && !str_contains($r['error'], 'alice@example.com')
-            && str_contains($logged, '錯誤碼：1062、SQLSTATE 23000') && str_contains($logged, '資料表：wp_secret_internal_table')
+            && str_contains($logged, '錯誤碼：1062、SQLSTATE 23000') && str_contains($logged, '資料表：wp_b、wp_secret_internal_table')
             && !str_contains($logged, 'Duplicate entry') && !str_contains($logged, 'ERROR 1062')
             && !str_contains($logged, 'alice') && !str_contains($logged, '0912') && !str_contains($logged, '4111');
     });
@@ -2265,6 +2265,17 @@ namespace {
         return $res instanceof WP_Error && (int)($res->get_error_data()['status'] ?? 0) === 400
             && !str_contains((string)$res->get_error_message(), 'secret_internal_table')
             && !str_contains((string)$res->get_error_message(), 'alice@example.com');
+    });
+    ps080_check('S17i2 還原失敗的當下就寫哪一張資料表，並指到「錯誤紀錄」；紀錄裡是原本的表名，不是暫存表名', function () use ($s, $dump, $live, $w) {
+        $w->tables = $live;
+        $w->inserted = [];
+        $w->failPattern = '/^INSERT INTO `wp_ysrt_[a-f0-9]{8}_2`/';
+        $r = ps080_restore($s['host'], $dump);
+        $rows = $w->inserted['wp_ys_wc_migration_errors'] ?? [];
+        preg_match('/資料表 (wp_[a-z_0-9]+)/u', $r['error'], $m);
+        return !$r['ok'] && $w->tables === $live && isset($m[1]) && !str_contains($m[1], 'ysrt') && isset($live[$m[1]])
+            && str_contains($r['error'], '原本的資料表沒有變動') && str_contains($r['error'], '「錯誤紀錄」') && !str_contains($r['error'], '詳細原因')
+            && count($rows) === 1 && str_contains($rows[0]['message'], '資料表：' . $m[1]) && !str_contains($rows[0]['message'], 'ysrt');
     });
     $w->failPattern = null;
     // 連線斷掉時 wpdb 會自己接回、把同一句再送一次：沒提交的列已經不見，之後每一句卻都成功。
@@ -2328,7 +2339,7 @@ namespace {
             $d = $stream();
             $w->failSelect = null;
             $r = ps080_restore($s['host'], $d['sql']);
-            return $d['error'] !== '' && !str_contains($d['error'], 'crashed') && !$d['signed'] && !$r['ok'] && $w->tables === $live
+            return str_contains($d['error'], '資料表 wp_b') && str_contains($d['error'], '「錯誤紀錄」') && !str_contains($d['error'], 'crashed') && !$d['signed'] && !$r['ok'] && $w->tables === $live
                 && $d['log'] === ['backup_download：' . SqlBackupManager::LOG_DUMP_READ . '資料表：wp_b'];
         });
         $w->failSelect = null;
@@ -3462,14 +3473,19 @@ namespace {
             && str_contains($own, '0.8.0 and 0.7.17 were never released') && str_contains($own, '### From 0.8.0')
             && str_contains($own, 'Hub Client 2.0.7');
     });
-    ps080_check('S13f 版本 0.9.1（主檔標頭與常數一致）；CHANGELOG 的 [0.9.1] 在 [0.9.0] 上面，寫匯入順序與 Hub Client 2.0.12', function () use ($main, $changelog) {
-        preg_match('/Version:\s*([0-9.]+)/', $main, $vh);
-        preg_match("/YS_CWCI_VERSION', '([0-9.]+)'/", $main, $vc);
+    ps080_check('S13f CHANGELOG 的 [0.9.1] 在 [0.9.0] 上面，寫匯入順序與 Hub Client 2.0.12', function () use ($changelog) {
         $at = strpos($changelog, '## [0.9.1]');
         $own = $at === false ? '' : (string)strstr(substr($changelog, $at), '## [0.9.0]', true);
-        return ($vh[1] ?? '') === '0.9.1' && ($vc[1] ?? '') === '0.9.1'
-            && $at !== false && $at < (int)strpos($changelog, '## [0.9.0]')
+        return $at !== false && $at < (int)strpos($changelog, '## [0.9.0]')
             && str_contains($own, '會員 → 商品 → 用外掛補商品設定的先補好 → 訂單') && str_contains($own, 'Hub Client 2.0.12');
+    });
+    ps080_check('S13q 版本 0.9.2：主檔標頭、常數與 CHANGELOG 最上面一段是同一個數字，[0.9.2] 只有一段，寫匯入順序與後台頁重做', function () use ($main, $changelog) {
+        preg_match('/Version:\s*([0-9.]+)/', $main, $vh);
+        preg_match("/YS_CWCI_VERSION', '([0-9.]+)'/", $main, $vc);
+        preg_match('/^## \[([0-9.]+)\]/m', $changelog, $top);
+        $own = (string)strstr((string)strstr($changelog, '## [0.9.2]'), '## [0.9.1]', true);
+        return ($vh[1] ?? '') === '0.9.2' && ($vc[1] ?? '') === '0.9.2' && ($top[1] ?? '') === '0.9.2' && substr_count($changelog, '## [0.9.2]') === 1
+            && str_contains($own, '會員 → 商品 → 用外掛補商品設定的先補好 → 訂單 → 優惠券 → 訂閱') && str_contains($own, '後台匯入頁重做') && str_contains($own, '要先登入會員才能用');
     });
     ps080_check('S13e 新的儲存路由都有權限檢查；備份下載與還原用 databaseAdmin（GET 也要 nonce）', function () use ($rest) {
         return (bool)preg_match("#'/backups/download'[\\s\\S]{0,200}'databaseAdmin'#", $rest)

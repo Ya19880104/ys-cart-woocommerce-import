@@ -129,6 +129,25 @@ namespace {
         && str_contains($orders, '新站顧客編號') && str_contains($orders, '只列一次') && str_contains($orders, '顧客 5、顧客 8'),
         'BD3 one list of the customers in the store\'s words: members by old member number; from orders by new site customer, once each');
 
+    // 「覆蓋已匯入」寫回舊站的庫存：叫店家用它再匯商品的清單，每一張都要寫已經開賣的網站不要用；訂單、會員的覆蓋不動庫存，不寫。
+    $stock = '所有商品的庫存會改回舊站的數字';
+    $warning = '已經開賣的網站不要用「覆蓋已匯入」：' . $stock . '。';
+    $missing = [];
+    $warned = [];
+    foreach (array_keys((array)(new ReflectionClass(Fields::class))->getConstant('LIST_SENTENCES')) as $name) {
+        $text = Fields::listSentence((string)$name, ['1001', '1002']);
+        if (str_ends_with($text, $warning)) { $warned[] = (string)$name; }
+        if (str_contains($text, '「覆蓋已匯入」') && !str_contains($text, $stock)) { $missing[] = (string)$name; }
+        if (substr_count($text, $stock) > 1) { $missing[] = $name . ' twice'; }
+    }
+    sort($missing);
+    sort($warned);
+    check($missing === ['guest_customer_not_written', 'member_write_failed'], 'OW1 every product list that says 「覆蓋已匯入」 also says what it does to the stock, once; only the order and member lists do not: ' . implode(', ', $missing));
+    check($warned === ['categories_not_in_package', 'categories_unreadable', 'category_import_failed', 'price_negative', 'price_negative_variant', 'product_attributes_old_package', 'product_options_renamed',
+        'product_price_missing', 'variant_expand_no_options', 'variant_not_for_sale', 'variant_price_missing'], 'OW2 the product lists that end with it: ' . implode(', ', $warned));
+    $long = Fields::listSentence('product_price_missing', ['7', '9'], 3, 2);
+    check(str_contains($long, '（5 個，舊站編號）：7、9。') && str_ends_with($long, '看過再上架。（另有 3 筆沒列出）' . $warning), 'OW3 it is the last thing on the line, also when not every number is listed: ' . $long);
+
     // ── pickup stores ──
     $ok = Fields::pickupStore(['id' => ' 123456 ', 'name' => '台北門市', 'address' => '台北市中正區某路 1 號']);
     check($ok['ok'] && $ok['columns'] === ['cvs_store_id' => '123456', 'cvs_store_name' => '台北門市', 'cvs_store_addr' => '台北市中正區某路 1 號'], 'a valid store becomes the three order columns');

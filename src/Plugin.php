@@ -6,6 +6,7 @@ namespace YangSheep\YsCartWooImport;
 defined('ABSPATH') || exit;
 
 use YangSheep\YsCartWooImport\Admin\AdminPage;
+use YangSheep\YsCartWooImport\Admin\YSCwciReleaseScreen;
 use YangSheep\YsCartWooImport\Cli\YSCwciExportCommand;
 use YangSheep\YsCartWooImport\Cli\YSCwciTokenCommand;
 use YangSheep\YsCartWooImport\Jobs\JobRunner;
@@ -51,6 +52,8 @@ final class Plugin
 
         // 核心放行匯入訂閱前問這個外掛：續約運費和 Woo 原運費不同又沒確認的擋下（後台「放行」也一樣）；舊核心沒有這項檢查就不會呼叫。
         add_filter(YSCwciImportGate::RELEASE_BLOCKERS_FILTER, [YSCwciImportGate::class, 'releaseBlockers'], 10, 3);
+        // 訂閱詳情頁的「放行」：首期還沒滿一期就要扣款的，核心處理之前先把首期單記好；放行前寫出舊站、新站的扣款時間。
+        YSCwciReleaseScreen::register();
         // 核心（3.0.7 起）問匯入的訂閱在舊站付過幾期（最少付款期數用）；舊核心不會問。
         add_filter(YSCwciImportGate::PRIOR_PERIODS_FILTER, [YSCwciImportGate::class, 'priorPaidPeriods'], 10, 3);
 

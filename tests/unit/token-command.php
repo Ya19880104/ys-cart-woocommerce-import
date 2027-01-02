@@ -31,22 +31,40 @@ namespace {
     if (!function_exists('sodium_crypto_box')) { echo "SKIP token command: no libsodium and no sodium_compat path given\n"; exit(2); }
 
     $base = rtrim(str_replace('\\', '/', (string)($argv[2] ?? sys_get_temp_dir())), '/') . '/cwci-cli-' . bin2hex(random_bytes(4));
-    mkdir($base . '/site/wp-content', 0777, true);
-    mkdir($base . '/keys', 0777, true);
+    // WordPress in a subfolder of the website: $base/web is what the web server serves, $base/web/site is WordPress.
+    mkdir($base . '/web/site/wp-content', 0777, true);
+    foreach (['/web/other', '/keys', '/web-private', '/linked', '/vhost', '/media/2027', '/plain/inner'] as $dir) { mkdir($base . $dir, 0777, true); }
     function cli_test_remove(string $dir): void {
         foreach (is_dir($dir) ? (scandir($dir) ?: []) : [] as $name) {
             if ($name === '.' || $name === '..') { continue; }
-            is_dir("{$dir}/{$name}") ? cli_test_remove("{$dir}/{$name}") : @unlink("{$dir}/{$name}");
+            // A link is removed as a link: what it points at is not emptied through it.
+            if (is_link("{$dir}/{$name}") || (DIRECTORY_SEPARATOR === '\\' && is_dir("{$dir}/{$name}") && strcasecmp((string)realpath("{$dir}/{$name}"), (string)realpath($dir) . '\\' . $name) !== 0)) {
+                @unlink("{$dir}/{$name}") || @rmdir("{$dir}/{$name}");
+                continue;
+            }
+            is_dir("{$dir}/{$name}") ? cli_test_remove("{$dir}/{$name}") : (@unlink("{$dir}/{$name}") || @rmdir("{$dir}/{$name}"));
         }
         @rmdir($dir);
     }
     // Removed even when a check fails or the run dies (anything written by mistake goes too).
     register_shutdown_function(static function () use ($base): void { cli_test_remove($base); });
-    define('ABSPATH', $base . '/site/');
+    define('ABSPATH', $base . '/web/site/');
     define('WP_CLI', true);
 
     function get_current_user_id(): int { return 0; }
     function home_url(): string { return 'https://source.example'; }
+    $GLOBALS['options'] = ['siteurl' => 'https://source.example/site', 'home' => 'https://source.example', 'ys_cwci_storage_docroots' => []];
+    function get_option(string $key, mixed $default = false): mixed { return $GLOBALS['options'][$key] ?? $default; }
+    function update_option(string $key, mixed $value, mixed $autoload = null): bool { $GLOBALS['options'][$key] = $value; return true; }
+    function wp_unslash(mixed $value): mixed { return $value; }
+    function wp_salt(string $scheme = 'auth'): string { return 'not-a-real-salt'; }
+    function wp_upload_dir(mixed $time = null, bool $create = true): array { return ['basedir' => $GLOBALS['uploads'] ?? ABSPATH . 'wp-content/uploads']; }
+    /** A folder link; a junction on Windows, where a symbolic link needs more rights. */
+    function folder_link(string $target, string $link): bool {
+        if (DIRECTORY_SEPARATOR !== '\\') { return symlink($target, $link); }
+        exec('cmd /c mklink /J "' . str_replace('/', '\\', $link) . '" "' . str_replace('/', '\\', $target) . '" >NUL 2>&1', $lines, $code);
+        return $code === 0;
+    }
     function current_time(string $kind): string { return '2026-12-15 14:00:00'; }
     function wp_json_encode(mixed $value, int $flags = 0): string|false { return json_encode($value, $flags); }
     function apply_filters(string $hook, mixed $value, mixed ...$args): mixed { return $GLOBALS['filters'][$hook] ?? $value; }
@@ -141,7 +159,7 @@ namespace {
     foreach (['Database/TableMaker.php', 'Database/JobRepository.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php',
         'Tokens/YSCwciTokenEnvelopeException.php', 'Tokens/YSCwciTokenKeyring.php', 'Tokens/YSCwciTokenEnvelope.php', 'Tokens/YSCwciTokenPicker.php',
         'Tokens/YSCwciTokenImporter.php', 'Woo/YSCwciSourceFields.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciPersonName.php', 'Woo/YSCwciSubscriptionExporter.php', 'Woo/YSCwciTokenExporter.php', 'Jobs/YSCwciMailGuard.php',
-    'Cli/YSCwciTokenCommand.php'] as $file) { require $root . '/src/' . $file; }
+    'Security/YSCwciPrivateStorage.php', 'Security/YSCwciSitePaths.php', 'Cli/YSCwciTokenCommand.php'] as $file) { if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; } }
 
     $pass = 0; $fail = 0;
     function check(bool $ok, string $label): void {
@@ -169,8 +187,48 @@ namespace {
     // ── token-key-create ───────────────────────────────────
     $pp = 'a long enough passphrase';
     $keyPath = $base . '/keys/receiver.key';
-    check(run('token_key_create', [], ['out' => $base . '/site/receiver.key'], [$pp, $pp]) === 'out_inside_site', 'key file inside the site is refused');
-    check(run('token_key_create', [], ['out' => $base . '/site/wp-content/receiver.key'], [$pp, $pp]) === 'out_inside_site', 'key file inside wp-content is refused');
+    check(run('token_key_create', [], ['out' => $base . '/web/site/receiver.key'], [$pp, $pp]) === 'out_inside_site', 'key file inside the site is refused');
+    check(run('token_key_create', [], ['out' => $base . '/web/site/wp-content/receiver.key'], [$pp, $pp]) === 'out_inside_site', 'key file inside wp-content is refused');
+    // Everything the web server can read is refused, not only the WordPress folder.
+    $refused = static fn (string $path): bool => run('token_key_create', [], ['out' => $path], [$pp, $pp]) === 'out_inside_site' && !file_exists($path);
+    check($refused($base . '/web/receiver.key'), 'W1 WordPress in a subfolder: the website root above it is refused');
+    check($refused($base . '/web/other/receiver.key') && $refused($base . '/keys/../web/receiver.key') && $refused($base . '/web/site/../other/receiver.key'), 'W2 so is any other folder below the root, and a path that gets there with ..');
+    chdir($base . '/web/other');
+    check($refused('receiver.key') && $refused('../receiver.key') && $refused('./receiver.key'), 'W3 and a relative path from inside the root');
+    chdir(sys_get_temp_dir());
+    check(folder_link($base . '/web/other', $base . '/keys/into') && $refused($base . '/keys/into/receiver.key'), 'W4 a link outside that leads into the website is refused');
+    check(folder_link($base . '/linked', $base . '/web/pub') && $refused($base . '/web/pub/receiver.key'), 'W5 a link inside the website that leads outside is refused');
+    check($refused($base . '/linked/receiver.key') && $refused($base . '/linked/../linked/receiver.key'), 'W6 and so is the folder that link leads to, given by its own path');
+    check(folder_link($base . '/linked', $base . '/keys/twice') && $refused($base . '/keys/twice/receiver.key'), 'W7 also through a second link');
+    $GLOBALS['options']['ys_cwci_storage_docroots'] = [$base . '/vhost'];
+    check($refused($base . '/vhost/receiver.key'), 'W8 the website root seen in earlier web requests is refused');
+    $GLOBALS['options']['ys_cwci_storage_docroots'] = [];
+    $GLOBALS['uploads'] = $base . '/media';
+    check($refused($base . '/media/2027/receiver.key'), 'W9 an uploads folder outside WordPress is refused');
+    unset($GLOBALS['uploads']);
+    $GLOBALS['options']['siteurl'] = 'https://source.example';
+    file_put_contents($base . '/web/index.html', 'x');
+    check($refused($base . '/web/receiver.key'), 'W10 the address says nothing, but the folder above has a home page: refused');
+    unlink($base . '/web/index.html');
+    $GLOBALS['options']['siteurl'] = 'https://source.example/site';
+    check(run('token_key_create', [], ['out' => $base . '/web-private/receiver.key'], [$pp, $pp]) === 'ok' && is_file($base . '/web-private/receiver.key'), 'W11 a folder next to the root whose name starts the same is fine');
+    check(run('token_key_create', [], ['out' => $base . '/web/receiver.key'], [$pp, $pp]) === 'out_inside_site' && $GLOBALS['prompts'] === [] && str_contains(out(), 'outside the website folder'), 'W12 refused before the passphrase is asked, and says where to write');
+    if (@symlink($base . '/web/late.key', $base . '/keys/late.key')) {
+        check(run('token_key_create', [], ['out' => $base . '/keys/late.key'], [$pp, $pp]) !== 'ok' && !file_exists($base . '/web/late.key'), 'W13 a file name that is itself a link is refused, even when nothing is there yet');
+        unlink($base . '/keys/late.key');
+    }
+    $paths = '\\YangSheep\\YsCartWooImport\\Security\\YSCwciSitePaths';
+    if (class_exists($paths)) {
+        mkdir($base . '/plain/public_html/shop', 0777, true);
+        $site = new $paths(['abspath' => $base . '/plain/public_html/shop', 'site_url' => 'https://shop.example']);
+        check($site->exposes($base . '/plain/public_html/a.key') && !$site->exposes($base . '/plain/inner/a.key'), 'W14 a folder above named like a website root is refused, the one next to it is fine');
+        $site = new $paths(['abspath' => $base . '/web/site', 'site_url' => 'https://a.example/elsewhere']);
+        check(!$site->exposes($base . '/keys/a.key') && $site->exposes($base . '/web/site/a.key'), 'W15 an address that does not match the folders adds nothing');
+        $site = new $paths(['abspath' => '', 'document_roots' => ['', '/']]);
+        check(!$site->exposes($base . '/keys/a.key'), 'W16 an empty or whole-disk root does not refuse everything');
+    } else {
+        check(false, 'W14 website root paths class');
+    }
     check(run('token_key_create', [], ['out' => $base . '/missing/receiver.key'], [$pp, $pp]) === 'out_dir_missing', 'missing folder is refused');
     check(run('token_key_create', [], [], [$pp, $pp]) === 'out_missing', 'output path is required');
     check(run('token_key_create', [], ['out' => $keyPath], [$pp, 'something else entirely']) === 'passphrase_mismatch' && !is_file($keyPath), 'passphrase confirmation must match');
@@ -195,7 +253,9 @@ namespace {
     $otherKey = base64_encode(str_repeat("\x07", 32));
     check(run('token_export', [], ['recipient-key' => $otherKey, 'recipient-fingerprint' => $recipientFp, 'out' => $pkgPath]) === 'recipient_fingerprint_mismatch' && !is_file($pkgPath), 'a swapped public key is refused');
     check($GLOBALS['subscription_reads'] === 0 && noCanary(out()), 'refused exports read no subscription and print no token');
-    check(run('token_export', [], $exportArgs + ['out' => $base . '/site/tokens.pkg']) === 'out_inside_site', 'package inside the site is refused');
+    check(run('token_export', [], $exportArgs + ['out' => $base . '/web/site/tokens.pkg']) === 'out_inside_site', 'package inside the site is refused');
+    check(run('token_export', [], $exportArgs + ['out' => $base . '/web/tokens.pkg']) === 'out_inside_site' && run('token_export', [], $exportArgs + ['out' => $base . '/linked/tokens.pkg']) === 'out_inside_site',
+        'W17 the card package follows the same rule');
     check(run('token_export', [], $exportArgs + ['out' => $pkgPath, 'gateway' => 'bad gateway!']) === 'gateway_invalid', 'bad gateway id is refused');
     check(run('token_export', [], ['recipient-key' => $publicKey, 'recipient-fingerprint' => ' ' . strtoupper($recipientFp) . ' ', 'out' => $pkgPath]) === 'ok' && is_file($pkgPath), 'token package is written when the fingerprint matches (case and spaces ignored)');
     $senderFp = outValue('Sender fingerprint');
@@ -232,11 +292,17 @@ namespace {
     check($seen === ['CANARYKEY31:::CANARYTOKEN31', 'CANARYKEY32:::CANARYTOKEN32'], 'mapper receives the original tokens');
     $job = $GLOBALS['wpdb']->jobs[1] ?? [];
     check(($job['status'] ?? '') === 'completed' && ($job['entity'] ?? '') === 'payment_tokens' && json_decode((string)$job['options_json'], true)['dry_run'] === true, 'dry run is recorded as a completed job');
+    // The job list shows what happened to the cards: the numbers of the job, and one sentence in its cursor.
+    $shown = static fn (array $job): array => [(int)($job['processed_count'] ?? -1), (int)($job['success_count'] ?? -1), (int)($job['error_count'] ?? -1),
+        json_decode((string)($job['cursor_json'] ?? ''), true)['note'] ?? null];
+    check($shown($job) === [2, 2, 0, '檢查結果：會建 2 張、沿用 0 張、擋下 0 張。'], 'TC1 a dry run says how many cards it would save: ' . json_encode($shown($job), JSON_UNESCAPED_UNICODE));
     // Blocked cards are listed by reason code; card_key_missing is the number of customers to ask to save their card again.
     $GLOBALS['filters'][YSCwciTokenImporter::MAPPER_FILTER] = ['cwtpfw' => static fn(array $row, array $ctx): array => $row['woo_token_id'] === '77'
         ? ['status' => 'rejected', 'reason' => 'card_key_missing'] : ['status' => 'would_create', 'note' => 'default_kept']];
     check(run('token_import', [$pkgPath], $importArgs + ['dry-run' => true], [$pp]) === 'ok' && outValue('Blocked') === '1' && outValue('Would create') === '1',
         'a dry run with a blocked card still finishes');
+    $job = $GLOBALS['wpdb']->jobs[array_key_last($GLOBALS['wpdb']->jobs)];
+    check($shown($job) === [2, 1, 1, '檢查結果：會建 1 張、沿用 0 張、擋下 1 張。擋下的原因請看匯入報告。'], 'TC2 a blocked card counts as a problem, and the sentence says where the reason is: ' . json_encode($shown($job), JSON_UNESCAPED_UNICODE));
     check(outValue('Blocked card_key_missing') === '1' && outValue('Note default_kept') === '1', 'the output counts blocked cards by reason code and notes by note');
     check(str_contains(out(), 'card_key_missing') && str_contains(out(), 'save their card again') && str_contains(out(), 'default card'),
         'the output says card_key_missing is the number of customers to ask to save their card again, and what default_kept means');
@@ -259,6 +325,13 @@ namespace {
         return $ctx['dry_run'] ? ['status' => 'would_create'] : ['status' => 'created', 'card_id' => 500 + (int)$row['woo_token_id']];
     }];
     check(run('token_import', [$pkgPath], $importArgs, [$pp]) === 'ok' && outValue('Created') === '2', 'real import maps every card');
+    $job = $GLOBALS['wpdb']->jobs[array_key_last($GLOBALS['wpdb']->jobs)];
+    check($shown($job) === [2, 2, 0, '建了 2 張、沿用 0 張、擋下 0 張。'] && $job['status'] === 'completed', 'TC3 a real import: processed, saved and the sentence are the real numbers: ' . json_encode($shown($job), JSON_UNESCAPED_UNICODE));
+    $sentence = static fn (array $counts, bool $dryRun): string => method_exists(YSCwciTokenImporter::class, 'summary') ? YSCwciTokenImporter::summary($counts, $dryRun) : '';
+    check($sentence(['created' => 3, 'reused' => 1, 'existing' => 0, 'blocked' => 0], false) === '建了 3 張、沿用 1 張、擋下 0 張。'
+        && $sentence(['created' => 1, 'reused' => 0, 'existing' => 2, 'blocked' => 1], false) === '建了 1 張、沿用 0 張、擋下 1 張、之前已經匯入過 2 張。擋下的原因請看匯入報告。'
+        && $sentence(['would_create' => 1, 'would_reuse' => 4, 'existing' => 0, 'blocked' => 0], true) === '檢查結果：會建 1 張、沿用 4 張、擋下 0 張。',
+        'TC4 saved, already on this site, blocked and imported before are told apart');
     check(!str_contains(out(), 'Blocked card_key_missing') && !str_contains(out(), 'Note '), 'nothing blocked and no notes: no reason or note lines');
     check(($GLOBALS['mail_hook_seen']['pre_wp_mail'] ?? false) === true && ($GLOBALS['mail_hooks']['pre_wp_mail'] ?? -1) === 0, 'token import ran under the mail guard and removed it');
     $fp = hash('sha256', 'https://source.example');
@@ -268,8 +341,10 @@ namespace {
     check(noCanary($all) && !str_contains($all, $pp), 'no token or passphrase in output, jobs, maps or report');
 
     // nothing was written inside the fake site
+    foreach (['/web/pub', '/keys/into', '/keys/twice'] as $link) { @rmdir($base . $link) || @unlink($base . $link); }
+    check(is_dir($base . '/linked') && is_dir($base . '/web/other'), 'the links are gone, the folders they led to are not');
     $siteFiles = [];
-    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($base . '/site', FilesystemIterator::SKIP_DOTS)) as $f) { $siteFiles[] = (string)$f; }
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($base . '/web', FilesystemIterator::SKIP_DOTS)) as $f) { $siteFiles[] = (string)$f; }
     check($siteFiles === [], 'nothing was written inside the site folder');
     cli_test_remove($base);
     check(!is_dir($base), 'temporary folder removed');

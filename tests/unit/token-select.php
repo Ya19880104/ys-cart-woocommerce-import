@@ -48,6 +48,13 @@ namespace {
 
     function get_current_user_id(): int { return 0; }
     function home_url(): string { return 'https://source.example'; }
+    // What the check of the output place reads about the website (YSCwciSitePaths).
+    $GLOBALS['options'] = ['siteurl' => 'https://source.example', 'home' => 'https://source.example', 'ys_cwci_storage_docroots' => []];
+    function get_option(string $key, mixed $default = false): mixed { return $GLOBALS['options'][$key] ?? $default; }
+    function update_option(string $key, mixed $value, mixed $autoload = null): bool { $GLOBALS['options'][$key] = $value; return true; }
+    function wp_unslash(mixed $value): mixed { return $value; }
+    function wp_salt(string $scheme = 'auth'): string { return 'not-a-real-salt'; }
+    function wp_upload_dir(mixed $time = null, bool $create = true): array { return ['basedir' => ABSPATH . 'wp-content/uploads']; }
     function current_time(string $kind): string { return '2026-12-22 14:00:00'; }
     function wp_json_encode(mixed $value, int $flags = 0): string|false { return json_encode($value, $flags); }
     function apply_filters(string $hook, mixed $value, mixed ...$args): mixed { return $GLOBALS['filters'][$hook] ?? $value; }
@@ -157,7 +164,7 @@ namespace {
     foreach (['Database/TableMaker.php', 'Database/JobRepository.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php',
         'Tokens/YSCwciTokenEnvelopeException.php', 'Tokens/YSCwciTokenKeyring.php', 'Tokens/YSCwciTokenEnvelope.php', 'Tokens/YSCwciTokenPicker.php',
         'Tokens/YSCwciTokenImporter.php', 'Woo/YSCwciSourceFields.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciPersonName.php', 'Woo/YSCwciSubscriptionExporter.php', 'Woo/YSCwciTokenExporter.php', 'Jobs/YSCwciMailGuard.php',
-        'Cli/YSCwciTokenCommand.php'] as $file) { require $root . '/src/' . $file; }
+        'Security/YSCwciPrivateStorage.php', 'Security/YSCwciSitePaths.php', 'Cli/YSCwciTokenCommand.php'] as $file) { require $root . '/src/' . $file; }
 
     $pass = 0; $fail = 0;
     function check(bool $ok, string $label): void {

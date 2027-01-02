@@ -5,6 +5,7 @@ namespace YangSheep\YsCartWooImport\Rest;
 
 defined('ABSPATH') || exit;
 
+use YangSheep\YsCartWooImport\Database\YSCwciShownTime;
 use YangSheep\YsCartWooImport\Security\YSCwciPrivateStorage;
 
 /**
@@ -51,6 +52,8 @@ final class JobPresenter
             $available = true;
         }
 
+        // 工作紀錄那一列寫的時間（網站沒設定時區時是台灣時間）；updated_at 照存的送。
+        $row['updated_at_shown'] = YSCwciShownTime::text((string)($row['updated_at'] ?? ''));
         $row['package_ref'] = $ref;
         $row['package_available'] = $available;
 

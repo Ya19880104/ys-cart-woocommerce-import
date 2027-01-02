@@ -115,7 +115,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciPasswordImport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciBirthday.php',
-        'YsCart/YSCwciOrderImportPolicy.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'YsCart/OrderMapper.php', 'YsCart/CustomerMapper.php', 'YsCart/YSCwciAccountFacts.php', 'YsCart/YSCwciCustomerRoles.php', 'YsCart/CustomerImporter.php'] as $file) {
+        'YsCart/YSCwciOrderImportPolicy.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'YsCart/OrderMapper.php', 'YsCart/CustomerMapper.php', 'YsCart/YSCwciAccountFacts.php', 'YsCart/YSCwciCustomerRoles.php', 'YsCart/YSCwciMemberTier.php', 'YsCart/CustomerImporter.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 

@@ -7,17 +7,19 @@ defined('ABSPATH') || exit;
 
 final class ErrorRepository
 {
-    public function record(int $jobId, string $entity, string $sourceId, string $message, array $context = []): void
+    /** @return bool 有沒有真的寫進去 */
+    public function record(int $jobId, string $entity, string $sourceId, string $message, array $context = []): bool
     {
         global $wpdb;
-        $wpdb->insert(TableMaker::errorsTable(), [
+
+        return $wpdb->insert(TableMaker::errorsTable(), [
             'job_id' => $jobId,
             'entity' => $entity,
             'source_id' => $sourceId,
             'message' => $message,
             'context_json' => wp_json_encode($context),
             'created_at' => current_time('mysql'),
-        ]);
+        ]) !== false;
     }
 
     /** 報告一頁幾列（後台畫面翻頁用）。 */
@@ -34,6 +36,20 @@ final class ErrorRepository
             YSCwciFieldReport::ENTITY,
             max(1, $limit),
             max(0, $offset)
+        )) ?: [];
+    }
+
+    /** 下載備份與還原的錯誤（不屬於任何工作），最新的在前面。 */
+    public function recentBackupErrors(int $limit): array
+    {
+        global $wpdb;
+        $table = TableMaker::errorsTable();
+
+        return $wpdb->get_results($wpdb->prepare(
+            "SELECT id, entity, message, created_at FROM {$table} WHERE job_id = 0 AND entity IN (%s, %s) ORDER BY id DESC LIMIT %d",
+            'backup_restore',
+            'backup_download',
+            max(1, $limit)
         )) ?: [];
     }
 

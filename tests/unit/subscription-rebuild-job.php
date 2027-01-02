@@ -58,7 +58,7 @@ namespace {
 
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/JobRepository.php', 'Database/YSCwciSourceGuard.php', 'Jobs/Scheduler.php', 'Rest/YSCwciImportOptions.php',
-        'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciRebuildJob.php'] as $file) {
+        'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciRebuildJob.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -134,9 +134,9 @@ namespace {
     check(str_contains($cli, '@subcommand subscription-rebuild') && str_contains($cli, "YSCwciRebuildJob::create((int)\$jobArg, array_keys(\$ids), (\$assoc['fulfillment-done'] ?? false) === true"),
         'W1 the WP-CLI command builds the job with the ids and only a plain --fulfillment-done flag');
     check(str_contains($app, 'name="rebuild_subscriptions"') && str_contains($app, 'name="fulfillment_done"'), 'W2 the subscription import form has both fields');
-    check(str_contains($js, 'extras.rebuild_subscriptions = [...new Set(rebuild)];') && str_contains($js, "if (fulfillmentDone) { extras.fulfillment_done = true; }")
-        && str_contains($js, "'shipping_method_map', 'rebuild_subscriptions', 'fulfillment_done'].forEach((key) => data.delete(key));"),
-        'W3 the admin script sends both as job options and not to the upload');
+    check(str_contains($js, 'extras.rebuild_subscriptions = [...new Set(rebuild)];') && str_contains($js, "if (data.get('fulfillment_done')) { extras.fulfillment_done = true; }")
+        && str_contains($js, "data.append('package', item.file);") && substr_count($js, '.append(') === 1,
+        'W3 the admin script sends both as job options; the upload carries the file only');
 
     echo "Subscription rebuild job: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

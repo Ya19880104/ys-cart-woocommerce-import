@@ -36,10 +36,11 @@ final class YSCwciSubscriptionMapper
      * @param string               $importTime 站台時間 Y-m-d H:i:s
      * @param array<string, mixed> $gatewayMap 額外的付款方式對應（Woo gateway id → YS gateway id）
      * @param array<string, string> $shippingMethodMap Woo 運送方式（方式 id:實例 id 或方式 id）→ YS CART 物流方式 id
-     * @return array{decision: string, reasons: array<int, string>, warnings: array<int, string>, data: array<string, mixed>, summary: array<string, mixed>, renewals: array<int, array<string, mixed>>, fulfillment: array<string, string>}
+     * @param array{lead: int, delay: int, anchored: bool}|null $timing 核心的續約時機設定（YSCwciImportGate::renewalTiming()），只用在說明的句子
+     * @return array{decision: string, reasons: array<int, string>, warnings: array<int, string>, data: array<string, mixed>, summary: array<string, mixed>, renewals: array<int, array<string, mixed>>, fulfillment: array<string, string>, first_period: array{kind: string, start: string, from: string, next_payment_date: string, cycle: array{billing_period: string, billing_interval: int}}|null}
      */
     public static function map(array $record, array $refs, string $importTime, \DateTimeZone $siteTz, array $gatewayMap = [], array $shippingMethodMap = [],
-        array $methodTypes = []): array
+        array $methodTypes = [], ?array $timing = null): array
     {
         // 履約（運送方式、門市、收件人）：這裡只對照與檢查，結果以代碼放進摘要與對應表。收件資料由匯入器在進閘門後
         // 交給核心綁定（bindInput()）；對不到的不擋匯入，訂閱照樣進匯入閘門（暫停、不扣款），報告標出來。
@@ -98,19 +99,30 @@ final class YSCwciSubscriptionMapper
         if (!isset($state['blocked']) && $next === null) {
             $reasons[] = 'next_payment_missing';
         }
-        // 下次扣款日已過（照標準訂閱流程，落後的期數不補收）：落後不超過一期保留原日期，放行後核心下一個整點排程只收這一期；
+        // 下次扣款日已過（照標準訂閱流程，落後的期數不補收）：落後不超過一期保留原日期，放行後核心下一次每小時排程只收這一期；
         // 超過一期就推到第一個晚於匯入時間的週期日寫進核心，原日期記在摘要與對應表，報告標 next_payment_rolled。
-        $schedulePlan = ['rule' => 'on_schedule', 'next_payment_date' => $next];
+        // 首期已付、下次扣款日離開始日還沒滿一期（舊站改早）：見 firstPeriodPlan()；離開始日不到 1 天的改成開始日＋1 天，標 first_period_moved。
+        $schedulePlan = ['rule' => 'on_schedule', 'next_payment_date' => $next, 'first' => null];
         if ($next !== null && in_array($period, self::SUPPORTED_PERIODS, true) && $interval >= 1 && $interval <= self::MAX_INTERVAL) {
-            $schedulePlan = self::nextPaymentRule($next, $importTime, $period, $interval);
+            $schedulePlan = self::nextPaymentPlan(($record['parent_paid'] ?? false) === true ? $start : null, $next, $importTime, $period, $interval);
         }
-        $storedNext = $schedulePlan['rule'] === 'rolled_forward' ? $schedulePlan['next_payment_date'] : $next;
+        $storedNext = $schedulePlan['next_payment_date'];
+        $first = $schedulePlan['first'];
+        $moved = $first !== null && $first['from'] !== $first['next_payment_date'];
         if ($schedulePlan['rule'] === 'rolled_forward') {
             $warnings[] = 'next_payment_rolled';
             $notes[] = sprintf('下次扣款日 %s 已落後超過一期，照標準訂閱流程不補收落後的期數：已改成下一個週期日 %s。', $next, $storedNext);
-        } elseif ($next !== null && $next < $importTime) {
+        }
+        if ($first !== null) {
+            if ($moved) {
+                $warnings[] = 'first_period_moved';
+            }
+            $notes[] = self::firstPeriodNote($first, $timing, $importTime);
+        }
+        if ($schedulePlan['rule'] !== 'rolled_forward' && $storedNext !== null && $storedNext < $importTime) {
             $warnings[] = 'next_payment_past';
-            $notes[] = sprintf('下次扣款日 %s 已過、落後不到一期：保留原日期，放行後下一個整點排程會建這一期的訂單並扣款，只扣這一期。', $next);
+            $notes[] = sprintf('下次扣款日 %s 已過、落後不到一期：%s放行後一小時內會建這一期的訂單%s，只扣這一期。', $storedNext, $moved ? '' : '保留原日期，',
+                $timing !== null && !$timing['anchored'] && $timing['delay'] > 0 ? sprintf('，再過 %d 天扣款', $timing['delay']) : '並扣款');
         }
 
         // 金額。
@@ -223,7 +235,7 @@ final class YSCwciSubscriptionMapper
 
         if ($reasons !== []) {
             return ['decision' => 'blocked', 'reasons' => $reasons, 'warnings' => $warnings, 'data' => [], 'summary' => $summary, 'renewals' => $renewals,
-                'fulfillment' => $fulfillment];
+                'fulfillment' => $fulfillment, 'first_period' => $first];
         }
 
         $data = [
@@ -255,7 +267,7 @@ final class YSCwciSubscriptionMapper
         ];
 
         return ['decision' => 'import', 'reasons' => [], 'warnings' => $warnings, 'data' => $data, 'summary' => $summary, 'renewals' => $renewals,
-            'fulfillment' => $fulfillment];
+            'fulfillment' => $fulfillment, 'first_period' => $first];
     }
 
     /**
@@ -546,6 +558,135 @@ final class YSCwciSubscriptionMapper
         }
 
         return strcmp($date, $now) > 0 ? ['rule' => 'rolled_forward', 'next_payment_date' => $date] : $unknown;
+    }
+
+    /**
+     * 匯入時的下次扣款日：先照 nextPaymentRule()，再看首期（$start 是已付首期的開始日；首期沒付給 null，不看首期）。
+     * first：首期還沒滿一期就要扣款時的 firstPeriodPlan()，加 start（開始日）與 from（改之前的日期；沒有改就和 next_payment_date 相同），其他是 null。
+     *
+     * @return array{rule: string, next_payment_date: string, first: array{kind: string, start: string, from: string, next_payment_date: string, cycle: array{billing_period: string, billing_interval: int}}|null}
+     */
+    public static function nextPaymentPlan(?string $start, string $next, string $now, string $period, int $interval): array
+    {
+        $plan = self::nextPaymentRule($next, $now, $period, $interval);
+        $first = $start === null ? null : self::firstPeriodPlan($start, $plan['next_payment_date'], $period, $interval);
+        if ($first === null) {
+            return $plan + ['first' => null];
+        }
+        $from = $plan['next_payment_date'];
+        if ($first['next_payment_date'] !== $from) {
+            // 日期晚了不到 1 天：落後不超過一期的規則用新的日期再看一次（可能變成還沒到）。
+            $rule = $plan['rule'] === 'rolled_forward' ? $plan['rule'] : self::nextPaymentRule($first['next_payment_date'], $now, $period, $interval)['rule'];
+            $plan = ['rule' => $rule, 'next_payment_date' => $first['next_payment_date']];
+        }
+
+        return $plan + ['first' => ['start' => $start, 'from' => $from] + $first];
+    }
+
+    /**
+     * 首期已經付清、下次扣款日 $next 卻在「開始日 $start＋一期」之前（舊站對齊扣款日、把第一次續扣改早）：核心會當成首期已付的期間、
+     * 把日期往後改，所以要在首期單記下首期實際的長度 cycle（日或週的整數倍，核心只收 1～52；加上開始日不晚於下次扣款日）。
+     * 離開始日不到 1 天的沒有這麼短的長度可記：下次扣款日改成開始日＋1 天。日期相差照站台時間算，不進位。
+     * kind：same_time（差不到 1 分鐘）、under_day（不到 1 天，含比開始日早）、short（1 天以上，日期不變）。滿一期、讀不懂回 null。
+     *
+     * @return array{kind: string, next_payment_date: string, cycle: array{billing_period: string, billing_interval: int}}|null
+     */
+    public static function firstPeriodPlan(string $start, string $next, string $period, int $interval): ?array
+    {
+        $full = self::advancePeriod($start, $period, $interval);
+        if ($full === null || !self::isSiteTime($next) || strcmp($next, $full) >= 0) {
+            return null;
+        }
+        $seconds = self::secondsBetween($start, $next);
+        $days = intdiv(max(0, $seconds), 86400);
+        if ($days < 1) {
+            return ['kind' => abs($seconds) < 60 ? 'same_time' : 'under_day', 'next_payment_date' => (string)self::advancePeriod($start, 'day', 1),
+                'cycle' => ['billing_period' => 'day', 'billing_interval' => 1]];
+        }
+
+        return ['kind' => 'short', 'next_payment_date' => $next, 'cycle' => $days <= self::MAX_INTERVAL
+            ? ['billing_period' => 'day', 'billing_interval' => $days]
+            : ['billing_period' => 'week', 'billing_interval' => min(self::MAX_INTERVAL, intdiv($days, 7))]];
+    }
+
+    /**
+     * 首期還沒滿一期的說明（匯入報告與放行畫面同一句）：改了時間的寫舊站、新站兩個時間、晚多久與原因；沒改的寫照舊站的日期。
+     * 後面接實際哪時候扣款：下次扣款日不一定就是扣款那一天，要看訂閱設定（chargePlan()）；讀不到設定就寫看哪兩項，不寫日期。
+     *
+     * @param array{start: string, from: string, next_payment_date: string} $first nextPaymentPlan() 的 first
+     * @param array{lead: int, delay: int, anchored: bool}|null $timing YSCwciImportGate::renewalTiming()
+     * @param string $now 現在的站台時間
+     */
+    public static function firstPeriodNote(array $first, ?array $timing = null, string $now = ''): string
+    {
+        [$start, $from, $next] = [$first['start'], $first['from'], $first['next_payment_date']];
+        $said = $from === $next
+            ? sprintf('下次扣款時間 %s 離開始日 %s 還沒滿一期（舊站把日期改早）：新站照舊站的日期，沒有改，只扣一次。', $next, $start)
+            : sprintf('舊站的下次扣款時間是 %s，新站的是 %s（%s）：舊站的時間%s，首期已經付清，新站的下次扣款時間最早只能排在開始日滿 1 天。金額不變，只扣一次。', $from, $next,
+                self::laterBy($from, $next), self::secondsBetween($start, $from) <= -60 ? sprintf('比開始日 %s 早', $start) : sprintf('離開始日 %s 不到 1 天', $start));
+        if ($timing === null || !self::isSiteTime($next) || !self::isSiteTime($now)) {
+            return $said . '實際哪一天扣款，照新站訂閱設定的「續約訂單產生時機」與「自動扣款延遲」。';
+        }
+        $plan = self::chargePlan($next, $timing, $now);
+        $delay = $timing['delay'];
+        $said .= '照新站現在的訂閱設定，' . match (true) {
+            // 核心的續約排程每小時跑一次，幾分跑看網站，所以寫「一小時內」。
+            $timing['anchored'] && $plan['begun'] => '放行後一小時內扣款。',
+            $timing['anchored'] => sprintf('%s 之後一小時內扣款；在那之後才放行，就在放行後一小時內扣款。', $plan['charge']),
+            $plan['begun'] => '放行後一小時內建續約訂單' . ($delay === 0 ? '並扣款。' : sprintf('，再過 %d 天扣款。', $delay)),
+            $delay === 0 => sprintf('%s 之後一小時內建續約訂單並扣款；在那之後才放行，就在放行後一小時內建單並扣款。', $plan['build']),
+            default => sprintf('%s 之後一小時內建續約訂單、%s 之後一小時內扣款；在 %s 之後才放行，就在放行後一小時內建單、再過 %d 天扣款。',
+                $plan['build'], $plan['charge'], $plan['build'], $delay),
+        };
+        // 核心同一天最多自動扣一期：今天剛付過首期的，最早隔天，原定扣款日更晚就照原定。
+        $today = substr($now, 0, 10);
+        if (substr($start, 0, 10) === $today) {
+            $said .= sprintf('付首期的當天不會再扣款，最早 %s。', max(substr($next, 0, 10), substr((string)self::advancePeriod($today . ' 00:00:00', 'day', 1), 0, 10)));
+        }
+
+        return $said;
+    }
+
+    /**
+     * 照訂閱設定，下次扣款日是 $due 的那一期什麼時候建續約訂單（build：到期日前幾天）、什麼時候扣款（charge：建單後幾天），算法同核心。
+     * begun：那個時間（兩個設定都沒存過的站看扣款時間，其他看建單時間）到 $now 已經過了，放行後下一次每小時排程就會做。
+     *
+     * @param array{lead: int, delay: int, anchored: bool} $timing
+     * @return array{build: string, charge: string, begun: bool}
+     */
+    public static function chargePlan(string $due, array $timing, string $now): array
+    {
+        $at = new \DateTimeImmutable($due, new \DateTimeZone('UTC'));
+        $build = $at->modify(sprintf('-%d days', $timing['lead']))->format('Y-m-d H:i:s');
+        $charge = $at->modify(sprintf('%+d days', $timing['delay'] - $timing['lead']))->format('Y-m-d H:i:s');
+
+        return ['build' => $build, 'charge' => $charge, 'begun' => strcmp($timing['anchored'] ? $charge : $build, $now) <= 0];
+    }
+
+    /** $to 比 $from 晚多久：「晚 1 天」「晚 4 小時 5 分」；不到 1 分鐘寫「晚不到 1 分鐘」。 */
+    public static function laterBy(string $from, string $to): string
+    {
+        $minutes = intdiv(max(0, self::secondsBetween($from, $to)), 60);
+        $parts = [];
+        foreach ([[1440, '天'], [60, '小時'], [1, '分']] as [$size, $unit]) {
+            if ($minutes >= $size) {
+                $parts[] = intdiv($minutes, $size) . ' ' . $unit;
+                $minutes %= $size;
+            }
+        }
+
+        return $parts === [] ? '晚不到 1 分鐘' : '晚 ' . implode(' ', $parts);
+    }
+
+    /** 兩個站台時間相差幾秒（$to 比較早是負數）；讀不懂當 0。 */
+    private static function secondsBetween(string $from, string $to): int
+    {
+        if (!self::isSiteTime($from) || !self::isSiteTime($to)) {
+            return 0;
+        }
+        $utc = new \DateTimeZone('UTC');
+
+        return (new \DateTimeImmutable($to, $utc))->getTimestamp() - (new \DateTimeImmutable($from, $utc))->getTimestamp();
     }
 
     /**

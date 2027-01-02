@@ -30,6 +30,7 @@ namespace {
         return true;
     }
     function get_option(string $key, mixed $default = false): mixed { return $GLOBALS['ef_options'][$key] ?? $default; }
+    function wp_max_upload_size(): int { return 64 * 1024 * 1024; }
     function delete_option(string $key): bool { unset($GLOBALS['ef_options'][$key]); return true; }
 
     final class WP_Error {
@@ -95,6 +96,7 @@ namespace YangSheep\YsCartWooImport\YsCart {
 
 namespace {
     use YangSheep\YsCartWooImport\Backups\SqlBackupManager;
+    use YangSheep\YsCartWooImport\Database\YSCwciReportCodes;
     use YangSheep\YsCartWooImport\Jobs\JobRunner;
     use YangSheep\YsCartWooImport\Jobs\Scheduler;
     use YangSheep\YsCartWooImport\Packages\PackageLifecycle;
@@ -104,8 +106,8 @@ namespace {
     use YangSheep\YsCartWooImport\YsCart\ProductImporter;
 
     $root = dirname(__DIR__, 2);
-    foreach (['Database/TableMaker.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php', 'Database/YSCwciErrorFacts.php',
-        'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciDeliveryTime.php', 'YsCart/OrderImporter.php',
+    foreach (['Database/TableMaker.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php', 'Database/YSCwciErrorFacts.php', 'Database/YSCwciReportCodes.php',
+        'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciDeliveryTime.php', 'YsCart/OrderImporter.php',
         'Jobs/JobRunner.php', 'Backups/SqlBackupManager.php', 'Rest/BackupController.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
@@ -194,9 +196,9 @@ namespace {
 
     // ── Failed job: reason code, exception class, our sentence and next step, then only the allowlisted facts ──
     /** @return array{0: array, 1: array, 2: ErrorFactsDb} */
-    function runFailing(\Throwable $e): array {
+    function runFailing(\Throwable $e, string $type = 'import'): array {
         $db = $GLOBALS['wpdb'] = new ErrorFactsDb();
-        $db->job = (object)['id' => 41, 'status' => 'running', 'type' => 'import', 'entity' => 'products', 'options_json' => '{}', 'cursor_json' => '{}'];
+        $db->job = (object)['id' => 41, 'status' => 'running', 'type' => $type, 'entity' => 'products', 'options_json' => '{}', 'cursor_json' => '{}'];
         $GLOBALS['ef_options'] = [];
         Scheduler::$enqueued = [];
         PackageLifecycle::$ended = [];
@@ -206,7 +208,8 @@ namespace {
         return [$result, $rows, $db];
     }
     $fact = '這一批處理到一半出錯，工作已停止並標記為失敗，不會再排下一批。';
-    $next = '請依錯誤碼、資料表與位置排除原因後重新建立工作。';
+    $next = '下一步：再匯一次，已匯入的不會重複建；還是失敗，請到「工作紀錄」按這個工作的「匯入報告」，下載 CSV 交給技術人員。';
+    $pack = '下一步：再打包一次；還是失敗，請到「工作紀錄」按這個工作的「錯誤」，下載 CSV 交給技術人員。';
     $thrown = new \RuntimeException("Unable to persist import progress and cursor: ERROR 1062 (23000): Duplicate entry 'alice@example.com' for key 'wp_ys_wc_migration_jobs.PRIMARY' 0912-345-678");
     [$result, $rows, $db] = runFailing($thrown);
     $message = (string)($rows[0][1]['message'] ?? '');
@@ -219,20 +222,41 @@ namespace {
     check($message !== '' && hasNone($message, ['Unable to persist', 'Duplicate entry', 'alice', '0912', 'PRIMARY', '例外：']),
         'J4 none of the original text lands in the job row');
     check($context === ['reason' => 'job_batch_failed', 'exception' => 'RuntimeException'], 'J5 the job row context keeps the reason code and the exception class only');
-    check(($result['status'] ?? null) === 'failed' && ($result['message'] ?? null) === $message && count($result) === 2,
-        'J6 the run result shows the same message, not the original');
+    // The report shows the sentence only; the codes, the table and the file:line are in the CSV's code column.
+    check(YSCwciReportCodes::job($message) === $fact . $next, 'J17 the report row ends with the next step, without codes, table or file:line: ' . YSCwciReportCodes::job($message));
+    $cell = YSCwciReportCodes::cell($message, 'job', is_array($context) ? $context : []);
+    check($cell === 'job_batch_failed RuntimeException | 錯誤碼：1062、SQLSTATE 23000；資料表：wp_ys_wc_migration_jobs；位置：error-facts.php:' . $thrown->getLine(),
+        'J18 the CSV code column keeps all of them for the technician: ' . $cell);
+    // The page gets a sentence for the store: what happened and what to do. The codes stay in the job row (the report's CSV).
+    $shown = '這一批處理到一半出錯，這個工作已經停止，不會再往下跑。';
+    check(($result['status'] ?? null) === 'failed' && ($result['message'] ?? null) === $shown . $next && count($result) === 2,
+        'J6 the page gets what happened and the next step in plain words: ' . (string)($result['message'] ?? ''));
+    check(hasNone((string)($result['message'] ?? ''), ['job_batch_failed', 'RuntimeException', '1062', 'SQLSTATE', 'wp_', '.php', 'Duplicate', 'alice']),
+        'J6b no code, class name, table or file position is handed to the page');
     check($db->job->status === 'failed' && PackageLifecycle::$ended === ['failed'] && Scheduler::$enqueued === [] && $GLOBALS['ef_options'] === [],
         'J7 the job is still marked failed, its package handled, no next batch, lock released');
     $gate = class_exists(YSCwciImportGate::class) ? YSCwciImportGate::CORE_MISSING : 'missing';
-    [, $rows] = runFailing(new \RuntimeException($gate));
+    [$result, $rows] = runFailing(new \RuntimeException($gate));
     $message = (string)($rows[0][1]['message'] ?? '');
     check(str_contains($message, $fact . $gate) && !str_contains($message, $next), 'J8 the plugin own notice (core 3.0.6 needed) is kept in place of the general next step');
+    check(($result['message'] ?? null) === $shown . $gate, 'J8b and the page gets it too');
+    $wait = defined(YSCwciImportGate::class . '::TABLE_NOT_READY') ? YSCwciImportGate::TABLE_NOT_READY : 'missing';
+    [$result, $rows] = runFailing(new \RuntimeException($wait));
+    check(($result['message'] ?? null) === $shown . $wait && str_contains((string)($rows[0][1]['message'] ?? ''), $fact . $wait) && str_contains($wait, '等幾分鐘') && !preg_match('/[a-z]+_[a-z]+/', $wait),
+        'J8c so is the one that says the subscription table is still being updated: ' . (string)($result['message'] ?? ''));
     [, $rows] = runFailing(new \RuntimeException('x' . $gate));
     check(!str_contains((string)($rows[0][1]['message'] ?? ''), $gate), 'J9 a message that only contains the notice is not kept');
     $stats = defined(OrderImporter::class . '::STATS_UNSUPPORTED') ? OrderImporter::STATS_UNSUPPORTED : 'missing';
-    [, $rows] = runFailing(new \RuntimeException($stats));
+    [$result, $rows] = runFailing(new \RuntimeException($stats));
     check(str_contains((string)($rows[0][1]['message'] ?? ''), $fact . 'Customer statistics synchronization requires YS CART 2.56.1 or later.'),
         'J10 the plugin own notice (YS CART 2.56.1 needed) is kept');
+    $old = '新站的 YS CART 版本太舊（要 2.56.1 以上），不能同步會員的消費統計。更新 YS CART，再匯一次。';
+    check(($result['message'] ?? null) === $shown . $old && YSCwciReportCodes::job((string)($rows[0][1]['message'] ?? '')) === $fact . $old
+        && str_contains(YSCwciReportCodes::cell((string)($rows[0][1]['message'] ?? ''), 'job', []), ' | 位置：error-facts.php:'),
+        'J10b the page and the report say it in Chinese: ' . (string)($result['message'] ?? ''));
+    [$result, $rows] = runFailing(new \RuntimeException('x'), 'export');
+    check(($result['message'] ?? null) === $shown . $pack && str_starts_with((string)($rows[0][1]['message'] ?? ''), 'job_batch_failed（')
+        && YSCwciReportCodes::job((string)($rows[0][1]['message'] ?? '')) === $fact . $pack, 'J16 a package that could not be made: the next step is to pack again, on the page and in the report');
     [, $rows] = runFailing(new class('boom alice@example.com') extends \RuntimeException {});
     $message = (string)($rows[0][1]['message'] ?? '');
     $context = json_decode((string)($rows[0][1]['context_json'] ?? ''), true);
@@ -277,14 +301,26 @@ namespace {
     $typeError = new \TypeError("Table 'shop.wp_ysrt_ab12cd34_2' doesn't exist alice@example.com 4111111111111111");
     $line = restoreLogFor($typeError);
     $response = $GLOBALS['ef_response'];
-    check($response instanceof \WP_Error && $response->get_error_message() === '還原失敗，詳細原因已記在外掛的錯誤紀錄。'
+    check($response instanceof \WP_Error && $response->get_error_message() === '還原失敗。程式出錯（TypeError，error-facts.php:' . $typeError->getLine() . '）。這次的紀錄在這一頁最下面的「錯誤紀錄」。'
         && $line === '還原途中發生非預期的錯誤，已停止還原。請依例外類別與位置排除原因後再還原。'
             . '例外：TypeError；資料表：wp_ysrt_ab12cd34_2；位置：error-facts.php:' . $typeError->getLine(),
-        'B2 an unexpected restore error logs our sentence, the exception class, the table and the file:line only');
+        'B2 an unexpected restore error says where it broke and where the record is; the log has our sentence, the exception class, the table and the file:line only');
     $GLOBALS['wpdb'] = new ErrorFactsDb();
     $response = (new BackupController())->restore($restoreRequest);
     check($response instanceof \WP_Error && $response->get_error_message() === '找不到上傳的備份檔案。' && $GLOBALS['wpdb']->inserts === [],
         'B3 a plain refusal is still shown as is and not logged');
+
+    // A file larger than the host accepts reaches PHP without its content: it must not look like no file was chosen.
+    $refusal4 = static function (array $files, string $length = '0'): string {
+        $_SERVER['CONTENT_LENGTH'] = $length;
+        $response = (new BackupController())->restore(new ErrorFactsRequest($files, ['confirm' => 'RESTORE']));
+        unset($_SERVER['CONTENT_LENGTH']);
+        return $response instanceof \WP_Error ? $response->get_error_message() : 'restored';
+    };
+    $tooBig = '備份檔太大，這個主機一次最多上傳 64 MB，資料沒有變動。請改用主機的資料庫工具還原，或請主機商調高上傳上限。';
+    check($refusal4(['backup' => ['name' => 'b.sql', 'tmp_name' => '', 'error' => UPLOAD_ERR_INI_SIZE]]) === $tooBig && $refusal4([], (string)(65 * 1024 * 1024)) === $tooBig,
+        'B4 a backup file over the upload limit says so, with the limit');
+    check($refusal4([]) === '請選擇要還原的 SQL 備份檔。' && $refusal4(['backup' => ['name' => '', 'tmp_name' => '', 'error' => UPLOAD_ERR_NO_FILE]]) === '請選擇要還原的 SQL 備份檔。', 'B5 no file chosen still asks for one');
 
     // ── The reviewer's seven probes: none of them may land, in the job row or in the restore log ──
     $probes = [
@@ -307,6 +343,32 @@ namespace {
     }
     [, $rows] = runFailing(new \RuntimeException("Duplicate entry 'O'Brien-Alice' for key 'wp_users.user_login'"));
     check(str_contains((string)($rows[0][1]['message'] ?? ''), '資料表：wp_users'), 'R6 still names the table');
+
+    // ── 0.9.2: wpdb refusing a statement itself (no MySQL error number): its fixed sentence and the table of that statement ──
+    $GLOBALS['wpdb'] = new ErrorFactsDb();
+    $refused = 'WordPress database error: Could not perform query because it contains invalid data.';
+    $refusal = static fn (string $text, string $table): mixed => method_exists($factsClass, 'wpdbRefusal') ? $factsClass::wpdbRefusal($text, $table) : 'missing';
+    check($refusal($refused, 'wp_ys_ec_customers') === ['reason' => $refused, 'tables' => ['wp_ys_ec_customers']], 'W1 wpdb refusing a statement gives its sentence and the table');
+    check($refusal("ERROR 1062 (23000): Duplicate entry 'alice@example.com' for key 'wp_x.PRIMARY'", 'wp_x') === null
+        && $refusal($refused . ' alice@example.com', 'wp_x') === null && $refusal('', 'wp_x') === null, 'W2 any other text is not taken for that sentence');
+    check(($refusal($refused, 'wp_alice_0912345678')['tables'] ?? null) === [] && ($refusal($refused, 'orders')['tables'] ?? null) === []
+        && ($refusal($refused, 'wp_a b')['tables'] ?? null) === [], 'W3 a table name that is not a plain table name of this site is left out');
+    check($factsClass::describe(['reason' => $refused, 'tables' => ['wp_a']]) === '原因：' . $refused . '；資料表：wp_a', 'W4 the reason is written before the table');
+    $src = (string)file_get_contents($root . '/src/Backups/SqlBackupManager.php');
+    check(str_contains($src, "\$this->run('INSERT INTO ' . \$this->quoteIdentifier(\$name) . substr(\$statement, (int)\$info['rest']), (string)\$info['table']);"),
+        'W5 the restore passes the real table of each INSERT to the failure log');
+
+    // ── The table a statement was for and the MySQL error number: wpdb's last_error has neither ──
+    $GLOBALS['wpdb'] = new ErrorFactsDb();
+    $with = static fn (string $text, string $table, int $code): ?array => (new \ReflectionMethod($factsClass, 'fromText'))->getNumberOfParameters() === 3 ? $factsClass::fromText($text, $table, $code) : null;
+    check($with('Lock wait timeout exceeded; try restarting transaction', 'wp_ys_ec_orders', 1205) === ['codes' => ['1205'], 'tables' => ['wp_ys_ec_orders'], 'columns' => []], 'P1 the table and the number are given by the caller');
+    check($with("Duplicate entry 'alice@example.com' for key 'wp_ysrt_ab12cd34_2.PRIMARY'", 'wp_users', 1062) === ['codes' => ['1062'], 'tables' => ['wp_users'], 'columns' => []], 'P2 the real table takes the place of the temporary one');
+    check($with('x', 'alice@example.com', 0) === $none && $with('x', 'orders', 99) === $none && $with('x', 'wp_alice_0912345678', 123456) === $none, 'P3 the same rules for the given table and number');
+    $plain = static fn (array $facts): string => method_exists($factsClass, 'plain') ? $factsClass::plain($facts) : 'missing';
+    check($plain(['codes' => ['1114', 'SQLSTATE HY000'], 'tables' => ['wp_a']]) === '資料表 wp_a：資料庫的空間滿了，請主機商加空間（錯誤碼 1114）。', 'P4 plain words: the table, the reason, the code');
+    check($plain(['codes' => ['1999'], 'tables' => ['wp_a']]) === '資料表 wp_a 出錯（錯誤碼 1999）。' && $plain(['codes' => ['1999']]) === '資料庫回報錯誤（錯誤碼 1999）。' && $plain(['tables' => ['wp_a']]) === '資料表 wp_a 出錯。' && $plain([]) === '', 'P5 a code without plain words is still given; nothing known says nothing');
+    check($plain(['codes' => ['4025'], 'tables' => ['wp_a']]) === '資料表 wp_a：裡面有資料不符合這張資料表的規則（CHECK）（錯誤碼 4025）。', 'P7 a CHECK rule the data does not meet');
+    check($plain(['codes' => ['2013']]) === '資料庫連線中斷了（錯誤碼 2013）。', 'P6 no table: the reason alone');
 
     echo "Error facts: {$pass} PASS / {$fail} FAIL\n";
     exit($fail > 0 ? 1 : 0);

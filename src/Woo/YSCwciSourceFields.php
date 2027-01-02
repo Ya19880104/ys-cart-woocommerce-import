@@ -18,12 +18,19 @@ use YangSheep\YsCartWooImport\Tokens\YSCwciTokenPicker;
  *   最後交給 filter ys_wc_import_pickup_store_layouts。
  * - 訂閱品項 meta：預設一個都不帶；要帶的 key 由 filter ys_wc_import_subscription_item_meta_keys 列出，
  *   付款外掛存卡片資料的 key 就算列了也不帶。
+ * - 會員等級與等級到期日：WooCommerce 沒有會員等級，沒有內建的 key；匯出選項 tier_meta_keys、tier_expiry_meta_keys 列的，
+ *   再交給 filter ys_wc_import_member_tier_meta_keys、ys_wc_import_member_tier_expiry_meta_keys（見 memberKeys()、member()）。
  */
 final class YSCwciSourceFields
 {
     public const BIRTHDAY_KEYS_FILTER = 'ys_wc_import_birthday_meta_keys';
     public const STORE_LAYOUTS_FILTER = 'ys_wc_import_pickup_store_layouts';
     public const SUBSCRIPTION_ITEM_META_FILTER = 'ys_wc_import_subscription_item_meta_keys';
+    public const MEMBER_TIER_KEYS_FILTER = 'ys_wc_import_member_tier_meta_keys';
+    public const MEMBER_EXPIRY_KEYS_FILTER = 'ys_wc_import_member_tier_expiry_meta_keys';
+
+    /** 會員等級、等級到期日的原字串最多幾個字；超過的不帶。 */
+    public const MEMBER_VALUE_MAX = 100;
 
     /** 會員 meta 裡常見的生日 key。 */
     public const USER_BIRTHDAY_KEYS = ['billing_birthday', 'birthday', 'billing_birthdate', 'birthdate', 'user_birthday', 'date_of_birth', 'birth_date', 'dob'];
@@ -88,6 +95,100 @@ final class YSCwciSourceFields
         }
 
         return null;
+    }
+
+    /**
+     * 要找的會員等級（$which＝'tier'）或等級到期日（'expiry'）meta key：匯出選項 tier_meta_keys／tier_expiry_meta_keys 列的，
+     * 再交給 filter（第二個參數 'tier' 或 'expiry'）。沒有內建的 key。
+     *
+     * @param array<string, mixed> $options
+     * @return list<string>
+     */
+    public static function memberKeys(array $options, string $which): array
+    {
+        $expiry = $which === 'expiry';
+        $keys = $options[$expiry ? 'tier_expiry_meta_keys' : 'tier_meta_keys'] ?? null;
+
+        return self::cleanKeys(self::filtered($expiry ? self::MEMBER_EXPIRY_KEYS_FILTER : self::MEMBER_TIER_KEYS_FILTER, is_array($keys) ? $keys : [], $expiry ? 'expiry' : 'tier'));
+    }
+
+    /**
+     * 會員的累積消費、訂單數、會員等級與等級到期日（新站 YS CART 3.0.7 起匯入時帶進會員資料）。讀不到的項目不帶鍵。
+     * - total_spent、total_orders：WooCommerce 自己算的（wc_get_customer_total_spent()、wc_get_customer_order_count()）。
+     *   累積消費是這個帳號名下處理中、已完成訂單的總額（退款不扣），去掉小數點後多的 0；訂單數是名下各種狀態的訂單。
+     *   第一次算時 WooCommerce 會把結果存成它自己的快取（會員 meta），和 WooCommerce 其他地方查這兩個數字時一樣。
+     * - tier、tier_expires_at：$tierKeys／$expiryKeys 依序第一個有值的（文字或數字、最多 MEMBER_VALUE_MAX 字、不含控制字元）。
+     *   到期日是 Unix 秒（9～10 位數）或毫秒（13 位數）時換成站台時間 Y-m-d H:i:s；20261231 這種 8 位數的日期換成 2026-12-31；
+     *   其他照原字串（匯入端檢查）。
+     *
+     * @param callable(string): mixed $meta
+     * @param list<string>            $tierKeys
+     * @param list<string>            $expiryKeys
+     * @return array{total_spent?: string, total_orders?: int, tier?: string, tier_expires_at?: string}
+     */
+    public static function member(int $userId, callable $meta, array $tierKeys, array $expiryKeys): array
+    {
+        $out = [];
+        if ($userId > 0 && function_exists('wc_get_customer_total_spent') && function_exists('wc_get_customer_order_count')) {
+            try {
+                $spent = wc_get_customer_total_spent($userId);
+                $count = wc_get_customer_order_count($userId);
+                $spent = is_string($spent) || is_int($spent) || is_float($spent) ? trim((string)$spent) : '';
+                if (preg_match('/^[0-9]+\.[0-9]+\z/', $spent) === 1) {
+                    $spent = rtrim(rtrim($spent, '0'), '.');
+                }
+                if ($spent !== '') {
+                    $out['total_spent'] = $spent;
+                }
+                if (is_int($count) || (is_string($count) && preg_match('/^[0-9]{1,10}\z/', $count) === 1)) {
+                    $out['total_orders'] = (int)$count;
+                }
+            } catch (Throwable $e) {
+                unset($e);
+                $out = [];
+            }
+        }
+        $tier = self::memberValue($meta, $tierKeys);
+        if ($tier !== null) {
+            $out['tier'] = $tier;
+        }
+        $expiry = self::memberValue($meta, $expiryKeys);
+        if ($expiry !== null) {
+            $out['tier_expires_at'] = self::memberDate($expiry);
+        }
+
+        return $out;
+    }
+
+    /** 依序第一個有值的 meta（文字或整數、去頭尾空白、最多 MEMBER_VALUE_MAX 字、不含控制字元）；都沒有回 null。 */
+    private static function memberValue(callable $meta, array $keys): ?string
+    {
+        foreach ($keys as $key) {
+            $value = $meta($key);
+            $value = is_string($value) || is_int($value) ? trim((string)$value) : '';
+            if ($value === '') {
+                continue;
+            }
+
+            return preg_match('/^[^\x00-\x1F\x7F]{1,' . self::MEMBER_VALUE_MAX . '}\z/u', $value) === 1 ? $value : null;
+        }
+
+        return null;
+    }
+
+    /** Unix 秒或毫秒 → 站台時間 Y-m-d H:i:s；8 位數的日期 → Y-m-d；其他照原字串。 */
+    private static function memberDate(string $value): string
+    {
+        if (preg_match('/^[0-9]{9,10}\z/', $value) === 1 || preg_match('/^[0-9]{13}\z/', $value) === 1) {
+            $ts = strlen($value) === 13 ? intdiv((int)$value, 1000) : (int)$value;
+
+            return function_exists('wp_date') ? (string)wp_date('Y-m-d H:i:s', $ts) : gmdate('Y-m-d H:i:s', $ts);
+        }
+        if (preg_match('/^([0-9]{4})([0-9]{2})([0-9]{2})\z/', $value, $m) === 1 && checkdate((int)$m[2], (int)$m[3], (int)$m[1])) {
+            return $m[1] . '-' . $m[2] . '-' . $m[3];
+        }
+
+        return $value;
     }
 
     /**

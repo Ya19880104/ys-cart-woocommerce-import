@@ -23,8 +23,8 @@ final class YSCwciTemperatureAssigner
 {
     public const SERVICE_FILTER = 'ys_mt_layer_assignment_service';
 
-    /** 停批時給操作者的說明（工作結果、報告列、WP-CLI 都用）。 */
-    public const RERUN_NOTE = '溫層寫入結果未證實，這一批已停下。請換新程序用同參數重跑：後台按「執行下一批」，或再跑一次 wp ys-wc-import job-run <工作編號>；會先用同一組商品、規格、溫層重送，再接著匯入下一筆。';
+    /** 停批時給店家的說明（工作結果、報告列）。按一次就是新的請求＝新程序。要打的指令只在 WP-CLI 的輸出寫（wp ys-wc-import job-run）。 */
+    public const RERUN_NOTE = '這一批已停下。請按「執行下一批」，會先把同一筆重寫一次，再接著匯入。';
 
     /** 多溫層 add-on 交出的服務；沒有、或不是預期的形狀＝null。 */
     public static function service(): ?object

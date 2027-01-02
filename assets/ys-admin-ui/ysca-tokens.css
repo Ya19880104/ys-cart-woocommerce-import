@@ -1,0 +1,152 @@
+/* YS 後台共用樣式 1.1.2：各 YS 外掛共用同一份，不在這裡改。 */
+
+:root {
+
+    --ysca-canvas:        #e9eef8;
+    --ysca-bg:            #f8f9fb;
+    --ysca-card:          #ffffff;
+    --ysca-card-soft:     #fbfcff;
+    --ysca-line:          #edf0f6;
+    --ysca-line-strong:   #dfe5ef;
+
+    --ysca-line-card:     #EEF2F7;
+    --ysca-border:        #E5E7EB;
+
+    --ysca-text:          #09090a;
+    --ysca-text-h1:       #1f1f1f;
+    --ysca-text-body:     #4c505b;
+    --ysca-muted:         #5f6773;
+    --ysca-soft:          #64748b;
+
+    --ysca-placeholder:   #9CA3AF;
+
+    --ysca-primary:       #1f5dcf;
+    --ysca-primary-hover: #174fc7;
+    --ysca-primary-strong:#123f9c;
+    --ysca-primary-soft:  #eef5ff;
+    --ysca-primary-tint:  #dde9ff;
+    --ysca-accent:        #5da0f9;
+
+    --ysca-primary-input-hover: #2563EB;
+
+    --ysca-success:       #0e7a5e;
+    --ysca-success-soft:  #e9fbf5;
+    --ysca-warning:       #9a6500;
+    --ysca-warning-soft:  #fff7e8;
+    --ysca-danger:        #b80b0b;
+    --ysca-danger-soft:   #fff0f0;
+    --ysca-info:          #1e88a3;
+    --ysca-info-soft:     #e6f7fb;
+
+    --ysca-space-1:  4px;
+    --ysca-space-2:  8px;
+    --ysca-space-3:  12px;
+    --ysca-space-4:  16px;
+    --ysca-space-5:  20px;
+    --ysca-space-6:  24px;
+    --ysca-space-8:  32px;
+
+    --ysca-space-10: 40px;
+    --ysca-space-12: 48px;
+
+    --ysca-radius-sm:    4px;
+    --ysca-radius:       8px;
+    --ysca-radius-card:  16px;
+    --ysca-radius-pill:  999px;
+
+    --ysca-radius-input: 12px;
+    --ysca-radius-btn:   12px;
+
+    --ysca-shadow-card:  0 1px 2px rgba(15, 23, 42, 0.04);
+    --ysca-shadow-pop:   0 22px 60px rgba(22, 34, 51, 0.08);
+    --ysca-shadow-focus: 0 0 0 3px rgba(39, 114, 239, 0.18);
+
+    --ysca-z-toast:    9000;
+    --ysca-z-modal:    8000;
+    --ysca-z-dropdown: 6000;
+    --ysca-z-sticky:   2000;
+    --ysca-z-wp-chrome-toggle: 100200;
+
+    --ysca-sidebar:    240px;
+    --ysca-sidebar-collapsed: 64px;
+    --ysca-topbar:     64px;
+    --ysca-content-max: 1480px;
+    --ysca-content-wide: 1680px;
+    --ysca-content-narrow: 1040px;
+
+    --ysca-control-h:    44px;
+    --ysca-control-h-sm: 32px;
+    --ysca-control-h-icon: 40px;
+
+    --ysca-row-h:        64px;
+
+    --ysca-select-sm:     140px;
+    --ysca-select-md:     180px;
+    --ysca-select-lg:     240px;
+    --ysca-select-search: 320px;
+
+    --ysca-admin-page-gap: var(--ysca-space-4);
+    --ysca-admin-page-top: var(--ysca-space-3);
+    --ysca-admin-card-padding: var(--ysca-space-6);
+    --ysca-admin-card-padding-compact: var(--ysca-space-4);
+    --ysca-admin-filter-padding: var(--ysca-space-4);
+    --ysca-admin-toolbar-gap: var(--ysca-space-3);
+    --ysca-admin-sidebar-item-h: 40px;
+    --ysca-admin-sidebar-subitem-h: 34px;
+
+    --ysca-font-sans:  Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    --ysca-font-mono:  ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+    --ysca-fs-xs:           11px;
+    --ysca-fs-sm:           12px;
+    --ysca-fs-base:         13px;
+    --ysca-fs-md:           14px;
+    --ysca-fs-lg:           16px;
+    --ysca-fs-h1:           24px;
+    --ysca-fs-h2:           20px;
+    --ysca-fs-h3:           16px;
+
+    --ysca-fs-page-title:   24px;
+    --ysca-fs-section:      20px;
+    --ysca-fs-subtitle:     18px;
+    --ysca-fs-card-title:   16px;
+    --ysca-fs-price:        20px;
+    --ysca-fs-body:         14px;
+    --ysca-fs-caption:      12px;
+    --ysca-line-tight:      1.18;
+    --ysca-line-base:       1.5;
+    --ysca-line-loose:      1.6;
+
+    --ysca-motion-fast: 120ms ease;
+    --ysca-motion:      180ms ease;
+    --ysca-motion-slow: 280ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --ysca-motion-fast: 1ms linear;
+        --ysca-motion:      1ms linear;
+        --ysca-motion-slow: 1ms linear;
+    }
+}
+
+@media (forced-colors: active) {
+
+    .ysca-btn,
+    .ysca-btn--primary,
+    .ysca-btn--ghost,
+    .ysca-btn--danger {
+        forced-color-adjust: none;
+        border: 1px solid CanvasText;
+    }
+    .ysca-nav__link.is-active {
+        outline: 2px solid CanvasText;
+        outline-offset: -2px;
+    }
+    .ysca-badge {
+        border: 1px solid CanvasText;
+    }
+    .ysca-card {
+        border: 1px solid CanvasText;
+    }
+}

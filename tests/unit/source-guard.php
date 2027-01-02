@@ -26,9 +26,11 @@ namespace {
         public string $prefix = 'wp_';
         public string $last_error = '';
         public bool $broken = false;
+        /** only this table cannot be read (wpdb clears last_error at the start of every query) */
+        public string $brokenTable = '';
         /** @var list<string> fingerprint of each map row */
         public array $maps = [];
-        /** @var list<array{type: string, fp: string, success: int}> */
+        /** @var list<array{type: string, fp: string, success: int, agreed?: bool, status?: string, dry?: bool}> */
         public array $jobs = [];
         public array $queries = [];
         public array $inserts = [];
@@ -37,6 +39,8 @@ namespace {
         public function get_results(string $sql, mixed $output = null): array {
             $this->queries[] = $sql;
             if ($this->broken) { $this->last_error = "Table 'wp_ys_wc_migration_maps' doesn't exist"; return []; }
+            $this->last_error = '';
+            if ($this->brokenTable !== '' && str_contains($sql, $this->brokenTable)) { $this->last_error = "Table doesn't exist"; return []; }
             [$text, $args] = array_pad(explode(' #ARGS#', $sql, 2), 2, '[]');
             $args = json_decode($args, true) ?: [];
             if (str_contains($text, 'wp_ys_wc_migration_maps')) {
@@ -52,6 +56,10 @@ namespace {
                 if (str_contains($text, "source_fingerprint <> ''") && $row['fp'] === '') { continue; }
                 if (str_contains($text, "type = 'import'") && $row['type'] !== 'import') { continue; }
                 if (str_contains($text, 'success_count > 0') && $row['success'] < 1) { continue; }
+                if (str_contains($text, "status <> 'cancelled'") && ($row['status'] ?? 'completed') === 'cancelled') { continue; }
+                if (str_contains($text, 'options_json LIKE %s') && !(in_array('%"allow_other_source":true%', $args, true) && ($row['agreed'] ?? false))) { continue; }
+                // jobs that only checked: options_json NOT LIKE '%"dry_run":true%' (as an argument or in the text)
+                if (str_contains($text, "COALESCE(options_json, '') NOT LIKE ") && (in_array('%"dry_run":true%', $args, true) || str_contains($text, '%"dry_run":true%')) && ($row['dry'] ?? false)) { continue; }
                 $counts[$row['fp']] = ($counts[$row['fp']] ?? 0) + 1;
             }
             $out = [];
@@ -170,6 +178,8 @@ namespace {
         'G10 a finished import job alone counts (core-owned product records leave no map row here)');
     $db->jobs = [['type' => 'import', 'fp' => $old, 'success' => 0], ['type' => 'export', 'fp' => $old, 'success' => 5]];
     check(refusal($other) === null, 'G11 an import job that wrote nothing and an export job do not count');
+    $db->jobs = [['type' => 'import', 'fp' => $old, 'success' => 5, 'dry' => true]];
+    check(refusal($other) === null, 'G11b a job that only checked wrote nothing either, however many rows could be imported');
     $db->maps = ['', ''];
     $db->jobs = [['type' => 'import', 'fp' => '', 'success' => 4]];
     check(refusal($other) === null, 'G12 records without a fingerprint do not count as another source');
@@ -189,6 +199,62 @@ namespace {
     $db->queries = [];
     refusal($other, ['allow_other_source' => true]);
     check($db->queries === [], 'G16 with the explicit option the record tables are not read');
+
+    // ── The store said yes once: the same source is not asked about again ──
+    /** The options a new import job of this source gets, and whether the guard still stops it. */
+    $next = static function (string $fingerprint, array $options = []): array {
+        $class = $GLOBALS['guardClass'];
+        if (!method_exists($class, 'withAgreed')) { return ['allow' => null, 'stops' => null]; }
+        $options = $class::withAgreed($fingerprint, $options);
+        return ['allow' => $options['allow_other_source'] ?? null, 'stops' => is_array($class::refusal($fingerprint, $options)), 'options' => $options];
+    };
+    $third = hash('sha256', 'https://third.example');
+    $imported = static fn (string $fp, bool $agreed = false, string $status = 'completed', int $success = 3): array
+        => ['type' => 'import', 'fp' => $fp, 'success' => $success, 'agreed' => $agreed, 'status' => $status];
+    $db->maps = [$old, $old];
+    $db->jobs = [$imported($old)];
+    check($next($other) === ['allow' => null, 'stops' => true, 'options' => []], 'N1 a source nobody was asked about yet still stops');
+    $db->jobs[] = $imported($other, true);
+    $r = $next($other, ['mode' => 'overwrite']);
+    check($r['allow'] === true && $r['stops'] === false && ($r['options']['mode'] ?? null) === 'overwrite', 'N2 after one import job made with the answer, the next one of that source goes on without asking');
+    $db->jobs = [$imported($old), $imported($other, true, 'completed', 0)];
+    check($next($other)['stops'] === false, 'N3 an import that wrote nothing counts as well: the answer was given there');
+    $checked = static fn (string $fp): array => ['dry' => true] + $imported($fp, true);
+    $db->jobs = [$imported($old), $checked($other)];
+    check($next($other) === ['allow' => null, 'stops' => true, 'options' => []], 'N3b an answer given to a check only does not count: the import asks again');
+    $db->jobs = [$imported($old), $checked($other), $imported($other, true)];
+    check($next($other)['stops'] === false, 'N3c after the import itself was agreed to, a check before it changes nothing');
+    $db->jobs = [$imported($old), $checked($other)];
+    check($next($old) === ['allow' => null, 'stops' => false, 'options' => []], 'N3d the first source is not stopped because another one was checked');
+    $db->jobs = [$imported($old), $imported($other, true, 'cancelled', 0)];
+    check($next($other)['stops'] === true, 'N4 a cancelled job does not: the store changed its mind, so it is asked again');
+    $db->jobs = [$imported($old), ['type' => 'export', 'fp' => $other, 'success' => 3, 'agreed' => true]];
+    check($next($other)['stops'] === true, 'N5 only import jobs count');
+    $db->maps = [$old, $other];
+    $db->jobs = [$imported($old), $imported($other, true)];
+    check($next($old) === ['allow' => true, 'stops' => false, 'options' => ['allow_other_source' => true]], 'N6 going back to the first source: it was here first and the other one was agreed to, nothing to ask');
+    check($next($third)['stops'] === true, 'N7 a third source is asked about');
+    $db->maps = [$old, $other, $third];
+    check($next($old)['stops'] === true, 'N8 with records of a source nobody agreed to, the first source is asked about');
+    $db->maps = [$other];
+    $db->jobs = [$imported($other, true)];
+    check($next($third) === ['allow' => null, 'stops' => true, 'options' => []], 'N8b every source on the site was agreed to, but this one was never here and never asked about: it is asked about');
+    $db->jobs = [$imported($other, true), $checked($third)];
+    check($next($third) === ['allow' => null, 'stops' => true, 'options' => []], 'N8c nor does a check of it make it one that was here before');
+    $db->maps = [$old];
+    $db->jobs = [$imported($old), $imported($other, true, 'completed', 0)];
+    check($next($old) === ['allow' => null, 'stops' => false, 'options' => []], 'N9 no records of another source: the option is not added');
+    $db->maps = [$old, $other];
+    $db->jobs = [$imported($old), $imported($other, true)];
+    $db->brokenTable = 'wp_ys_wc_migration_maps';
+    check($next($old)['allow'] === null, 'N10 records that cannot be read: the option is not added');
+    $db->brokenTable = 'wp_ys_wc_migration_jobs';
+    check($next($other)['allow'] === null && $next($other)['stops'] === true, 'N10b nor when the jobs cannot be read; the import stops');
+    $db->brokenTable = ''; $db->last_error = '';
+    $db->queries = [];
+    check($next('')['allow'] === null && ($next($other, ['allow_other_source' => true])['allow'] ?? null) === true && $db->queries === [], 'N11 without a fingerprint, or with the option already there, nothing is read');
+    $db->maps = [$old];
+    $db->jobs = [];
 
     // ── Job option ──
     $clean = YSCwciImportOptions::sanitize('customers', ['allow_other_source' => '1']);
@@ -246,6 +312,11 @@ namespace {
     $createAt = strpos($body, "->create('import'");
     check($guardAt !== false && $createAt !== false && $guardAt < $createAt && $guardAt > (int)strpos($body, 'YSCwciImportOptions::sanitize('),
         'W1 the import job endpoint asks the guard after the options are cleaned and before the job is created');
+    $againAt = strpos($body, '$options = YSCwciSourceGuard::withAgreed((string)($options[\'source_fingerprint\'] ?? \'\'), $options);');
+    check($againAt !== false && $againAt < $guardAt && $againAt > (int)strpos($body, 'YSCwciImportOptions::sanitize('), 'W3 and looks up an earlier answer first, after the options are cleaned');
+    $rebuild = (string)file_get_contents($root . '/src/Subscriptions/YSCwciRebuildJob.php');
+    $againAt = strpos($rebuild, 'YSCwciSourceGuard::withAgreed(');
+    check($againAt !== false && $againAt < (int)strpos($rebuild, 'YSCwciSourceGuard::refusal('), 'W4 so does the rebuild command');
     check((bool)preg_match("/new \\\\WP_Error\(\s*'ys_cwci_' \. \\\$refusal\['code'\],\s*\\\$refusal\['message'\],\s*\['status' => 409\]\s*\)/", $body),
         'W2 a refusal answers 409 with the reason code and the explanation');
 

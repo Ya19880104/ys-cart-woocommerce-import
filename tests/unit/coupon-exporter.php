@@ -293,14 +293,13 @@ namespace {
     $runner = (string)file_get_contents($root . '/src/Jobs/JobRunner.php');
     $template = (string)file_get_contents($root . '/templates/admin/app.php');
     $script = (string)file_get_contents($root . '/assets/js/admin.js');
-    check(str_contains($controller, "'coupons'") && str_contains($controller, 'ys_cwci_coupon_import_pending'), 'W1 coupons can be exported; a coupon import job is refused for now');
+    check(preg_match("/EXPORT_ENTITIES = \\[[^\\]]*'coupons'\\]/", $controller) === 1, 'W1 coupons can be exported');
     check(str_contains($runner, "'coupons' => (new YSCwciCouponExporter())->exportBatch(") && str_contains($runner, "'coupons' => 'coupons.jsonl'")
         && str_contains($runner, "'coupons' => \$job->entity === 'coupons'"), 'W2 the runner exports coupons and lists the file and count in the manifest');
-    check(str_contains($template, 'data-ys-cwci-export="coupons"') && str_contains($template, 'data-ys-cwci-coupon-exclude') && str_contains($script, 'coupons:')
-        && str_contains($script, 'exclude_codes'), 'W3 the export card has the coupon button and the codes to leave out');
+    check(str_contains($template, 'name="entities" value="coupons"') && str_contains($template, 'data-ys-cwci-coupon-exclude') && str_contains($script, 'coupons:')
+        && str_contains($script, 'exclude_codes'), 'W3 coupons can be ticked on the admin page, with the codes to leave out');
     $readme = (string)file_get_contents($root . '/README.md');
-    check(str_contains($readme, '### 優惠券（這一版只匯出）') && str_contains($readme, 'duplicate_code_not_applied') && str_contains($readme, 'ys_cwci_coupon_import_pending'),
-        'W4 the README says what is exported and that the import waits for the core');
+    check(str_contains($readme, '### 優惠券') && str_contains($readme, 'duplicate_code_not_applied'), 'W4 the README says what is exported');
 
     // A coupon limited to a role code that cannot be read: one report line with the coupon and the codes (no coupon code).
     $GLOBALS['coupons'] = [20010 => ['code' => 'vipmember', 'amount' => '80'], 20011 => ['code' => 'plain', 'amount' => '10']];

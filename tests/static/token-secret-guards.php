@@ -30,6 +30,7 @@ $secretFiles = [
     'src/Subscriptions/YSCwciSubscriptionMapper.php', 'src/Subscriptions/YSCwciSubscriptionImporter.php',
     'src/YsCart/YSCwciOrderImportPolicy.php', 'src/Jobs/YSCwciMailGuard.php', 'src/YsCart/YSCwciTemperaturePlan.php',
     'src/Woo/YSCwciSubscriptionProductTerms.php', 'src/YsCart/YSCwciTemperatureAssigner.php', 'src/Subscriptions/YSCwciImportGate.php',
+    'src/Subscriptions/YSCwciFirstPeriod.php', 'src/Admin/YSCwciReleaseScreen.php',
     'src/Woo/YSCwciMeianSource.php', 'src/YsCart/YSCwciMeianCarry.php',
 ];
 foreach ($secretFiles as $rel) {
@@ -82,13 +83,14 @@ $newFiles = array_merge($secretFiles, [
     'tests/unit/customer-import-errors.php', 'tests/unit/private-storage-080.php', 'src/YsCart/CustomerImporter.php',
     'src/Database/MapRepository.php', 'tests/unit/temperature-assign.php', 'tests/unit/admin-reconciliation-stop.cjs',
     'tests/unit/subscription-gate-missing.php', 'tests/unit/subscription-release.php', 'tests/unit/subscription-bind.php',
-    'tests/unit/subscription-shipping-fixed.php',
+    'tests/unit/subscription-shipping-fixed.php', 'tests/unit/subscription-first-period.php',
     'tests/unit/order-import-errors.php', 'src/YsCart/DownloadPermissionBackfiller.php',
     'tests/unit/error-facts.php', 'src/Database/JobRepository.php', 'src/Backups/SqlBackupManager.php', 'src/Rest/BackupController.php',
-    'src/Database/YSCwciErrorFacts.php', 'src/Database/YSCwciSourceGuard.php', 'tests/unit/source-guard.php',
+    'src/Database/YSCwciErrorFacts.php', 'src/Database/YSCwciSourceGuard.php', 'src/Database/YSCwciShownTime.php', 'tests/unit/source-guard.php',
+    'src/Database/YSCwciReportCodes.php', 'src/Database/YSCwciReportRecurring.php', 'src/Database/YSCwciReportText.php', 'tests/unit/report-view.php',
     'tests/unit/order-attribution.php', 'src/Woo/YSCwciSourceFields.php', 'src/YsCart/YSCwciMigrationFields.php', 'src/YsCart/OrderSourceRepository.php',
     'src/Woo/YSCwciProductRefs.php', 'tests/unit/product-export-types.php',
-    'tests/unit/meian-carry.php',
+    'tests/unit/meian-carry.php', 'tests/static/plain-words.php', 'src/YsCart/YSCwciCouponReport.php',
 ]);
 // The list is kept as sha256 of lower-case words so this public file does not spell the names out.
 $bannedHashes = [
@@ -285,8 +287,13 @@ foreach (glob($root . '/src/*/*.php') ?: [] as $file) {
 check($reportCalls >= 15, "report calls found ({$reportCalls})");
 check($copying === [], 'no report or log line copies a whole record, a database error or an exception message: ' . implode(', ', array_unique($copying)));
 check(count($restoreLogs) >= 2 && array_unique($restoreLogs) === ['facts'], 'every backup restore log line keeps only the allowlisted facts: ' . implode(', ', $restoreLogs));
-$restoreCalls = callArgs(code($root, 'src/Backups/SqlBackupManager.php'), '$this->logRestoreError');
-check(count($restoreCalls) >= 4 && array_filter($restoreCalls, static fn (string $a): bool => preg_match('/^self::LOG_[A-Z_]+, YSCwciErrorFacts::from(Text|Throwable)\(/', $a) !== 1) === [],
+$backupCode = code($root, 'src/Backups/SqlBackupManager.php');
+$restoreCalls = callArgs($backupCode, '$this->logRestoreError');
+// 0.9.2: the one call that is not a from*() result is the wpdb refusal, and $refused only ever comes from wpdbRefusal()
+// (WordPress' fixed sentence and the table name, never the statement).
+preg_match_all('/\$refused\s*=(?!=)\s*([^;]*);/', $backupCode, $refusedSets);
+check(count($restoreCalls) >= 4 && array_filter($restoreCalls, static fn (string $a): bool => preg_match('/^self::LOG_[A-Z_]+, YSCwciErrorFacts::from(Text|Throwable)\(/', $a) !== 1 && $a !== 'self::LOG_WPDB_REFUSED, $refused') === []
+    && $refusedSets[1] === ['YSCwciErrorFacts::wpdbRefusal($raw, $failedTable)'],
     'every restore log call passes our sentence and the facts taken from the error, never the error text: ' . implode(' | ', $restoreCalls));
 $runnerCode = code($root, 'src/Jobs/JobRunner.php');
 check(str_contains($runnerCode, 'YSCwciErrorFacts::describe(') && str_contains($runnerCode, 'YSCwciErrorFacts::fromThrowable($e)')

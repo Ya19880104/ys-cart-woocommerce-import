@@ -22,6 +22,7 @@ defined('ABSPATH') || exit;
  * - roles：只有客戶匯出有；只匯出有這些角色的帳號（角色代號）。沒帶時，能管理網站或商店的帳號以外都匯出
  *   （沒有角色的帳號只匯出有訂單或訂閱的）。
  * - birthday_meta_keys：只有客戶、訂單匯出有；站台自己存生日的 meta key（可以是中文），排在內建的 key 前面找。
+ * - tier_meta_keys、tier_expiry_meta_keys：只有客戶匯出有；站台自己存會員等級、等級到期日的 meta key（規則同 birthday_meta_keys）。
  * - pickup_store_sources：只有訂單、訂閱匯出有；門市欄位來源，一行一組「id=代號 key name=名稱 key address=地址 key json=JSON key」，
  *   每欄可以用逗號列幾個 key（依序找），要有 id 或 json；排在內建的來源前面找。
  */
@@ -131,7 +132,14 @@ final class YSCwciImportOptions
         $excludeCodes = self::couponCodes($options['exclude_codes'] ?? null);
         $autoApply = self::positiveIds($options['auto_apply_ids'] ?? null);
         $roles = self::roles($options['roles'] ?? null);
-        unset($options['birthday_meta_keys'], $options['pickup_store_sources'], $options['exclude_codes'], $options['auto_apply_ids'], $options['roles']);
+        $tierKeys = self::metaKeys($options['tier_meta_keys'] ?? null);
+        $expiryKeys = self::metaKeys($options['tier_expiry_meta_keys'] ?? null);
+        unset($options['birthday_meta_keys'], $options['pickup_store_sources'], $options['exclude_codes'], $options['auto_apply_ids'], $options['roles'],
+            $options['tier_meta_keys'], $options['tier_expiry_meta_keys']);
+        // 客戶匯出：站台自己存會員等級、等級到期日的 meta key（WooCommerce 沒有會員等級，見 YSCwciSourceFields::memberKeys()）。
+        if ($entity === 'customers') {
+            $options += array_filter(['tier_meta_keys' => $tierKeys, 'tier_expiry_meta_keys' => $expiryKeys]);
+        }
         // 客戶匯出：只匯出有這些角色的帳號（沒帶＝能管理網站或商店以外的都匯出，沒有角色的只匯出有訂單或訂閱的，見 CustomerExporter::skipReason()）。
         if ($entity === 'customers' && $roles !== []) {
             $options['roles'] = $roles;

@@ -10,6 +10,7 @@ use YangSheep\YsCartWooImport\Database\ErrorRepository;
 use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Database\YSCwciSourceGuard;
 use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
+use YangSheep\YsCartWooImport\Database\YSCwciReportCodes;
 use YangSheep\YsCartWooImport\Woo\CustomerExporter;
 use YangSheep\YsCartWooImport\Woo\OrderExporter;
 use YangSheep\YsCartWooImport\Woo\ProductExporter;
@@ -24,6 +25,7 @@ use YangSheep\YsCartWooImport\Security\YSCwciPrivateStorage;
 use YangSheep\YsCartWooImport\YsCart\CustomerImporter;
 use YangSheep\YsCartWooImport\YsCart\OrderImporter;
 use YangSheep\YsCartWooImport\YsCart\ProductImporter;
+use YangSheep\YsCartWooImport\YsCart\YSCwciCouponImporter;
 use YangSheep\YsCartWooImport\YsCart\YSCwciMeianCarry;
 
 final class JobRunner
@@ -32,7 +34,12 @@ final class JobRunner
     private const MAX_SECONDS = 15;
     private const FAILED_REASON = 'job_batch_failed';
     private const FAILED_FACT = '這一批處理到一半出錯，工作已停止並標記為失敗，不會再排下一批。';
-    private const FAILED_NEXT = '請依錯誤碼、資料表與位置排除原因後重新建立工作。';
+    /** 回給頁面的句子（店家看的）：發生什麼、下一步，沒有代碼、類別名與位置；那些在工作那一列（failureMessage()），報告的 CSV 看得到。下一步那兩句，報告也用。 */
+    private const SHOWN_FAILED = '這一批處理到一半出錯，這個工作已經停止，不會再往下跑。';
+    private const SHOWN_NEXT_IMPORT = '下一步：再匯一次，已匯入的不會重複建；還是失敗，請到「工作紀錄」按這個工作的「匯入報告」，下載 CSV 交給技術人員。';
+    private const SHOWN_NEXT_EXPORT = '下一步：再打包一次；還是失敗，請到「工作紀錄」按這個工作的「錯誤」，下載 CSV 交給技術人員。';
+    private const SHOWN_UNREPORTED = '匯入已暫停：新站沒有回報最後一筆寫進去沒有。請到新站看最後匯入的那一筆，等一分鐘再按「執行下一批」接著匯入。';
+    private const SHOWN_LOCKED = '上一批還沒有結束（可能在另一個視窗或背景執行），這次沒有跑。請等一分鐘，再按「執行下一批」。';
     /** 美安資料交到哪裡（工作 options 的鍵，跟 YSCwciMeianCarry 的 STATE_PRE、STATE_FINAL 一樣）。寫成字面值：類別載不到時匯入照跑。 */
     private const MEIAN_PRE = 'meian_pre';
     private const MEIAN_FINAL = 'meian_final';
@@ -93,7 +100,7 @@ final class JobRunner
             return [
                 'done' => false,
                 'status' => 'locked',
-                'message' => 'Job is already being processed.',
+                'message' => self::SHOWN_LOCKED,
             ];
         }
 
@@ -146,7 +153,7 @@ final class JobRunner
                         if ($schedule) {
                             (new Scheduler())->enqueue($jobId);
                         }
-                        return ['done' => false, 'status' => 'running', 'message' => 'Handing Meian data over before any order is changed; continues in the next batch.'];
+                        return ['done' => false, 'status' => 'running', 'message' => '先把美安資料交給新站，下一批接著交，交完才開始匯入訂單。'];
                     }
                     $job = $repo->find($jobId) ?: $job;
                 }
@@ -161,7 +168,7 @@ final class JobRunner
                         if ($schedule) {
                             (new Scheduler())->enqueue($jobId);
                         }
-                        return ['done' => false, 'status' => 'running', 'message' => 'Handing Meian data over; continues in the next batch.'];
+                        return ['done' => false, 'status' => 'running', 'message' => '正在把美安資料交給新站，下一批接著交。'];
                     }
                 }
                 $repo->complete($jobId);
@@ -178,14 +185,13 @@ final class JobRunner
             if ($e instanceof \YangSheep\Ecommerce\Services\Projection\YSCatalogMutationUncertain) {
                 // The original terminal is unknown. Do not write through that connection or enqueue another batch.
                 $retainLock = true;
-                return ['done'=>false, 'status'=>'reconciliation_required',
-                    'message'=>'Product import stopped because its commit result is unproven. Reconcile before retrying.'];
+                return ['done' => false, 'status' => 'reconciliation_required', 'message' => self::SHOWN_UNREPORTED];
             }
-            $message = self::failureMessage($e);
+            $message = self::failureMessage($e, (string)($job->type ?? ''));
             $repo->fail($jobId, $message, ['reason' => self::FAILED_REASON, 'exception' => YSCwciErrorFacts::exceptionClass($e)]);
             // 0.8.0：失敗也清掉這個工作的套件（匯出半成品、匯入讀的套件）。
             PackageLifecycle::onJobEnded(($repo->find($jobId) ?: $job), 'failed');
-            return ['status' => 'failed', 'message' => $message];
+            return ['status' => 'failed', 'message' => self::shownMessage($e, (string)($job->type ?? ''))];
         } finally {
             if (!$retainLock) {
                 $this->releaseJobLock($jobId);
@@ -209,7 +215,7 @@ final class JobRunner
                 'orders' => (new OrderExporter())->exportBatch((int)$job->id, $options, $cursor, $limits),
                 'subscriptions' => (new YSCwciSubscriptionExporter())->exportBatch((int)$job->id, $options, $cursor, $limits),
                 'coupons' => (new YSCwciCouponExporter())->exportBatch((int)$job->id, $options, $cursor, $limits),
-                default => ['done' => true, 'message' => 'Unsupported export entity.'],
+                default => ['done' => true, 'message' => '這支外掛不打包這種資料。'],
             };
         }
 
@@ -219,14 +225,15 @@ final class JobRunner
                 'products' => (new ProductImporter())->importBatch((int)$job->id, $options, $cursor, $limits),
                 'orders' => (new OrderImporter())->importBatch((int)$job->id, $options, $cursor, $limits),
                 'subscriptions' => (new YSCwciSubscriptionImporter())->importBatch((int)$job->id, $options, $cursor, $limits),
-                default => ['done' => true, 'message' => 'Unsupported import entity.'],
+                'coupons' => (new YSCwciCouponImporter())->importBatch((int)$job->id, $options, $cursor, $limits),
+                default => ['done' => true, 'message' => '這支外掛不匯入這種資料。'],
             }, static function (int $blocked) use ($job): void {
                 // 匯入一律不寄信：被擋下的信只記數量（不記收件人、主旨）；批次中途丟例外也照記。
                 (new ErrorRepository())->record((int)$job->id, 'mail', '', 'mail_blocked:' . $blocked, []);
             });
         }
 
-        return ['done' => true, 'message' => 'Unsupported job type.'];
+        return ['done' => true, 'message' => '這支外掛沒有這種工作。'];
     }
 
     private function resetExportPackage(object $job): void
@@ -374,25 +381,38 @@ final class JobRunner
 
     /**
      * 工作失敗那一列：原因碼（例外類別）、一句事實與下一步，最後是 YSCwciErrorFacts 取出的錯誤碼、表名、欄位與檔名:行號。
-     * 例外原文不寫進去。
+     * 例外原文不寫進去。報告只寫中間那兩句，頭尾放在 CSV 的「代碼」欄（YSCwciReportCodes::job()、codesIn()）。
      */
-    private static function failureMessage(Throwable $e): string
+    private static function failureMessage(Throwable $e, string $type): string
     {
         $class = YSCwciErrorFacts::exceptionClass($e);
         $short = substr((string)strrchr('\\' . $class, '\\'), 1);
         $facts = array_merge(YSCwciErrorFacts::fromThrowable($e), ['exception' => '']);
 
         return self::FAILED_REASON . '（' . $short . '）：' . self::FAILED_FACT
-            . (self::ownNotice($e) ?? self::FAILED_NEXT) . YSCwciErrorFacts::describe($facts);
+            . (self::ownNotice($e) ?? self::nextStep($type)) . YSCwciErrorFacts::describe($facts);
+    }
+
+    /** 工作失敗時回給頁面的那一句：發生什麼、下一步（外掛自己的升級提示代替一般的下一步，英文的換成中文）。 */
+    private static function shownMessage(Throwable $e, string $type): string
+    {
+        $notice = self::ownNotice($e);
+
+        return self::SHOWN_FAILED . ($notice !== null ? YSCwciReportCodes::job($notice) : self::nextStep($type));
+    }
+
+    private static function nextStep(string $type): string
+    {
+        return $type === 'export' ? self::SHOWN_NEXT_EXPORT : self::SHOWN_NEXT_IMPORT;
     }
 
     /**
-     * 外掛自己丟出、店家照著做就能排除的整句（核心太舊）：例外訊息逐字相同時回那句常數（不是例外原文），
+     * 外掛自己丟出、店家照著做就能排除的整句（核心太舊、核心的資料表還在更新）：例外訊息逐字相同時回那句常數（不是例外原文），
      * 用來代替一般的下一步。清單寫在方法裡，只有工作失敗時才會讀到那兩個類別。
      */
     private static function ownNotice(Throwable $e): ?string
     {
-        foreach ([YSCwciImportGate::CORE_MISSING, OrderImporter::STATS_UNSUPPORTED] as $notice) {
+        foreach ([YSCwciImportGate::CORE_MISSING, YSCwciImportGate::TABLE_NOT_READY, OrderImporter::STATS_UNSUPPORTED] as $notice) {
             if ($e->getMessage() === $notice) {
                 return $notice;
             }

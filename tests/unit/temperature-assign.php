@@ -167,6 +167,8 @@ namespace {
 
     const LAYER_MAP = ['cold' => 'mtl_chilled', 'frozen' => 'mtl_frozen'];
     const RERUN = '換新程序用同參數重跑';
+    /** 後台看到的那一句；指令只在 WP-CLI 的輸出寫。 */
+    const PRESS = '這一批已停下。請按「執行下一批」，會先把同一筆重寫一次，再接著匯入。';
 
     function fresh(array $products = [], array $variants = [], bool $service = true): TempDb {
         $db = $GLOBALS['wpdb'] = new TempDb();
@@ -316,8 +318,8 @@ namespace {
     check(codes($db) === ['temperature_assigned:mtl_chilled', 'temperature_unproven:mtl_frozen'], 'unproven receipt is reported as temperature_unproven');
     check(count(YSProduct::$types) === 2 && count(service()->calls) === 2, 'the batch stops right after the unproven row');
     check(($result['done'] ?? null) === false && ($result['stopped'] ?? null) === true && ($result['status'] ?? null) === 'temperature_retry_required'
-        && str_contains((string)($result['message'] ?? ''), RERUN), 'batch result says stopped and tells to rerun in a new process with the same parameters');
-    check(str_contains((string)(context($rows[1])['next_step'] ?? ''), RERUN), 'the unproven report row carries the rerun instruction');
+        && ($result['message'] ?? null) === PRESS, 'batch result says stopped and which button to press, without a command');
+    check((context($rows[1])['next_step'] ?? null) === PRESS, 'the unproven report row says the same');
     check(($cursor['stage'] ?? null) === 'products' && ($cursor['offset'] ?? null) === 2
         && ($cursor['temperature_retry'] ?? null) === ['source_id' => '11', 'product_id' => 102, 'variant_id' => 0, 'layer' => 'mtl_frozen'],
         'cursor moves past the committed row and keeps the exact call to resend');

@@ -26,7 +26,7 @@ use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
  * - 傾印包在一致性快照裡、每張表依主鍵排序；還原先寫進暫存表，全部成功後才用一句 RENAME TABLE
  *   原子交換，失敗就刪掉暫存表、原表不動。開頭 set_time_limit(0)、ignore_user_abort(true)。
  * - 還原邊讀邊切（YSCwciSqlStatementReader），不把整份讀進記憶體。
- * - 資料庫錯誤原文只寫進外掛錯誤表，畫面只拿到白話訊息。
+ * - 資料庫錯誤原文不寫進紀錄也不給畫面；兩邊都只有我方的句子、資料表與錯誤碼。
  * - 金鑰本身存在 options 表，傾印時跳過金鑰與還原鎖這兩列（本站與多站網路各子站的 options 表都一樣），
  *   否則拿到任何一份備份的人都能替假備份簽章。
  *
@@ -36,7 +36,7 @@ use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
  *   還原結束就拿掉）；欄位混用字元集的表會被它當成 ascii，一列中文就整份還原不了。
  * - 0.9.1：換表前確認還在同一條資料庫連線上，途中斷線又自動接回的（沒提交的列已經不見）不換表；
  *   下載時同樣要在同一條連線上讀完（斷線後快照已經不在），有資料表的結構或資料列讀不出來也停止輸出、不簽章，
- *   哪一張表記進錯誤紀錄。
+ *   哪一張表、什麼原因直接寫在訊息裡，也記進錯誤紀錄（後台「錯誤紀錄」看得到）。
  * - 同一個資料庫裡前綴重疊的另一個網站（另有自己的 options 表與 siteurl）不傾印、不還原。
  * - 金鑰、還原鎖與存放狀態在 RENAME 之前就寫進暫存的 options 表，換表一次到位；換表後清物件快取。
  * - 已知限制：觸發器、預存程序、事件不在備份裡，還原後原表的觸發器會跟著舊表一起刪掉；
@@ -137,9 +137,22 @@ final class SqlBackupManager
     public const LOG_CONSTRAINT = '有外鍵或 CHECK 約束沒能補回，請依資料表與錯誤碼補上。';
     public const LOG_DUMP_READ = '下載備份時有資料表讀不出來，已停止，那份備份不完整。請修好這張資料表後再下載一次。';
     public const LOG_DUMP_RECONNECTED = '下載備份途中資料庫連線中斷過，已停止，那份備份不完整。請再下載一次；一再發生請洽主機商。';
+    public const LOG_DUMP_UNEXPECTED = '下載備份途中發生非預期的錯誤，已停止，那份備份不完整。請依例外類別與位置排除原因後再下載。';
+    public const LOG_TABLE_LIST = '讀不出資料庫的資料表清單，已停止，資料沒有變動。請再試一次；一再發生請洽主機商。';
+    /** 0.9.2：WordPress（wpdb）自己拒絕送出、沒有到資料庫的句子：後面接 WordPress 的那句固定句與那一句要寫的資料表。 */
+    public const LOG_WPDB_REFUSED = '還原時 WordPress 拒絕送出一句資料（沒有送到資料庫，所以沒有錯誤碼），已停止還原，原本的資料表沒有變動。請依原因與資料表排除後再還原。';
 
     /** 最近一次失敗的資料庫錯誤原文（只用來取錯誤碼與表名，不寫進錯誤表、不給畫面）。 */
     private string $lastDbError = '';
+
+    /** 最近一次失敗的句子要寫的資料表（備份裡的真表名，不是暫存表名；不是建表或寫資料的句子是空字串）。 */
+    private string $lastDbTable = '';
+
+    /** 最近一次失敗的資料庫錯誤號（要在下一句之前向連線拿）。 */
+    private int $lastDbErrno = 0;
+
+    /** 正在還原（true）還是下載（false）：讀不出資料表清單時記成哪一種。 */
+    private bool $restoring = false;
 
     /** 這次還原拿到的鎖（到期時間），換表前一起寫進暫存的 options 表。 */
     private string $lockValue = '';
@@ -218,8 +231,8 @@ final class SqlBackupManager
                 $this->writeTable($handle, $table);
             }
             if ($wpdb->get_var('SELECT ' . self::CONNECTION_MARK) !== $mark) {
-                $this->logDumpStopped(self::LOG_DUMP_RECONNECTED, []);
-                throw new RuntimeException(__('下載途中資料庫連線中斷過，備份沒有完成。請再下載一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import'));
+                $where = $this->logDumpStopped(self::LOG_DUMP_RECONNECTED, []);
+                throw new RuntimeException(__('下載途中資料庫連線中斷過，備份沒有完成。請再下載一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import') . $where);
             }
             $this->write($handle, "\n" . self::FOREIGN_KEYS_ON . "\n" . self::COMPLETE_MARKER . "\n");
 
@@ -260,6 +273,7 @@ final class SqlBackupManager
         $isUpload = $tmp !== '' && is_uploaded_file($tmp);
         $handle = null;
         $locked = false;
+        $this->restoring = true;
 
         try {
             if (!$isUpload || (int)($file['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
@@ -298,7 +312,7 @@ final class SqlBackupManager
 
             $key = self::signingKey();
             if ($key === '') {
-                throw new RuntimeException(__('本站的備份簽章金鑰不存在（外掛可能曾被解除安裝），無法確認這份備份是本站產生的，已拒絕還原。請改用主機的資料庫工具匯入。', 'ys-cart-woocommerce-import'));
+                throw new RuntimeException(__('本站的備份簽章金鑰不存在（外掛可能曾被解除安裝），沒有金鑰就核對不了這份備份是不是本站產生的，已拒絕還原。請改用主機的資料庫工具匯入。', 'ys-cart-woocommerce-import'));
             }
 
             if (!hash_equals($this->hashBody($handle, $bodyLength, $key), $signature)) {
@@ -611,6 +625,8 @@ final class SqlBackupManager
         $rows = 0;
         $sinceCommit = 0;
         $this->lastDbError = '';
+        $this->lastDbTable = '';
+        $this->lastDbErrno = 0;
         // 換表會換掉 options 表；先讀出換表前要沿用的那幾列。
         $carry = $this->carriedOptionRows($plan['tables'], $key);
 
@@ -644,13 +660,13 @@ final class SqlBackupManager
                 }
 
                 if ($info['type'] === 'create') {
-                    $this->run('CREATE TABLE ' . $this->quoteIdentifier($name) . " (\n  " . implode(",\n  ", (array)$info['elements']) . "\n)" . (string)$info['options']);
+                    $this->run('CREATE TABLE ' . $this->quoteIdentifier($name) . " (\n  " . implode(",\n  ", (array)$info['elements']) . "\n)" . (string)$info['options'], (string)$info['table']);
                     $constraints[(string)$info['table']] = (array)$info['constraints'];
                     return;
                 }
 
                 // 備份裡的值原樣送出，不經過 prepare()、不再跳脫；% 不會被當成佔位或換成 {64 hex}。
-                $this->run('INSERT INTO ' . $this->quoteIdentifier($name) . substr($statement, (int)$info['rest']));
+                $this->run('INSERT INTO ' . $this->quoteIdentifier($name) . substr($statement, (int)$info['rest']), (string)$info['table']);
                 $rows++;
                 if (++$sinceCommit >= self::COMMIT_EVERY) {
                     $this->run('COMMIT');
@@ -688,18 +704,24 @@ final class SqlBackupManager
             $this->run('RENAME TABLE ' . implode(', ', $pairs));
         } catch (\Throwable $e) {
             $raw = $this->lastDbError;
+            $failedTable = $this->lastDbTable;
             $wpdb->query('ROLLBACK');
             $wpdb->query('DROP TABLE IF EXISTS ' . implode(', ', array_map([$this, 'quoteIdentifier'], array_values($staging))));
             $wpdb->query('SET autocommit=1');
             $wpdb->query('SET FOREIGN_KEY_CHECKS=1');
+            $why = '';
             if ($raw !== '') {
-                $this->logRestoreError(self::LOG_DB_FAILED, YSCwciErrorFacts::fromText($raw));
+                // 0.9.2：wpdb 自己拒絕的（沒有錯誤號）寫 WordPress 的那句固定句與那一句要寫的資料表，不寫資料內容；
+                // 其他照舊只寫從錯誤取出的錯誤碼、資料表與欄位。
+                $refused = YSCwciErrorFacts::wpdbRefusal($raw, $failedTable);
+                $why = $refused !== null
+                    ? $this->logRestoreError(self::LOG_WPDB_REFUSED, $refused)
+                    : $this->logRestoreError(self::LOG_DB_FAILED, YSCwciErrorFacts::fromText($raw, $failedTable, $this->lastDbErrno));
             }
             if ($e instanceof RuntimeException) {
-                throw $e;
+                throw $why === '' ? $e : new RuntimeException($e->getMessage() . $why, 0, $e);
             }
-            $this->logRestoreError(self::LOG_UNEXPECTED, YSCwciErrorFacts::fromThrowable($e));
-            throw new RuntimeException(self::dbFailed());
+            throw new RuntimeException(self::dbFailed() . $this->logRestoreError(self::LOG_UNEXPECTED, YSCwciErrorFacts::fromThrowable($e)), 0, $e);
         } finally {
             remove_filter('pre_get_table_charset', $skipCharsetCheck, 10);
         }
@@ -719,14 +741,14 @@ final class SqlBackupManager
             );
         }
         if ($old !== [] && $wpdb->query('DROP TABLE IF EXISTS ' . implode(', ', array_map([$this, 'quoteIdentifier'], $old))) === false) {
-            $this->logRestoreError(self::LOG_OLD_TABLES, YSCwciErrorFacts::fromText((string)$wpdb->last_error));
+            $this->logRestoreError(self::LOG_OLD_TABLES, YSCwciErrorFacts::fromText((string)$wpdb->last_error, '', self::dbErrno()));
             $warnings[] = __('換下來的舊資料表沒有刪掉，下次還原時會自動清除。', 'ys-cart-woocommerce-import');
         }
         foreach ($constraints as $table => $list) {
             foreach ($list as $constraint) {
                 if ($wpdb->query('ALTER TABLE ' . $this->quoteIdentifier((string)$table) . ' ADD ' . $constraint) === false) {
-                    $this->logRestoreError(self::LOG_CONSTRAINT, YSCwciErrorFacts::fromText((string)$wpdb->last_error));
-                    $warnings[] = __('有外鍵或 CHECK 約束沒能補回，詳細原因已記在外掛的錯誤紀錄。', 'ys-cart-woocommerce-import');
+                    $why = $this->logRestoreError(self::LOG_CONSTRAINT, YSCwciErrorFacts::fromText((string)$wpdb->last_error, (string)$table, self::dbErrno()));
+                    $warnings[] = __('有外鍵或 CHECK 約束沒能補回。', 'ys-cart-woocommerce-import') . $why;
                 }
             }
         }
@@ -832,19 +854,40 @@ final class SqlBackupManager
         }
     }
 
-    private function run(string $sql): void
+    /** @param string $table 這一句要寫的資料表（備份裡的真表名；失敗時記進錯誤紀錄用） */
+    private function run(string $sql, string $table = ''): void
     {
         global $wpdb;
 
         if ($wpdb->query($sql) === false) {
             $this->lastDbError = (string)$wpdb->last_error;
+            $this->lastDbTable = $table;
+            $this->lastDbErrno = self::dbErrno();
             throw new RuntimeException(self::dbFailed());
         }
     }
 
     private static function dbFailed(): string
     {
-        return __('資料庫還原失敗，原本的資料表沒有變動；詳細原因已記在外掛的錯誤紀錄。', 'ys-cart-woocommerce-import');
+        return __('資料庫還原失敗，原本的資料表沒有變動。', 'ys-cart-woocommerce-import');
+    }
+
+    /** last_error 只有文字，錯誤號要向連線拿；拿不到就是 0。 */
+    private static function dbErrno(): int
+    {
+        global $wpdb;
+
+        try {
+            return isset($wpdb->dbh) && $wpdb->dbh instanceof \mysqli ? mysqli_errno($wpdb->dbh) : 0;
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    /** 錯誤訊息後面接的一句：剛剛那筆記在哪裡看。 */
+    public static function recordedNote(): string
+    {
+        return __('這次的紀錄在這一頁最下面的「錯誤紀錄」。', 'ys-cart-woocommerce-import');
     }
 
     private static function changedDuringRestore(): string
@@ -855,49 +898,56 @@ final class SqlBackupManager
     /**
      * 錯誤紀錄只寫我方的固定句，加上 YSCwciErrorFacts 取出的錯誤碼、表名、欄位、例外類別與位置。
      *
-     * @param array{exception?: string, codes?: list<string>, tables?: list<string>, columns?: list<string>, at?: string} $facts
+     * @param array{exception?: string, codes?: list<string>, reason?: string, tables?: list<string>, columns?: list<string>, at?: string} $facts
+     * @return string 接在畫面訊息後面的字：哪張資料表、什麼原因；真的記進去了再說在哪裡看
      */
-    private function logRestoreError(string $sentence, array $facts): void
+    private function logRestoreError(string $sentence, array $facts): string
     {
+        $kept = false;
         try {
-            (new ErrorRepository())->record(0, 'backup_restore', '', $sentence . YSCwciErrorFacts::describe($facts));
+            $kept = (new ErrorRepository())->record(0, 'backup_restore', '', $sentence . YSCwciErrorFacts::describe($facts));
         } catch (\Throwable $e) {
             // 錯誤表寫不進去不影響回給畫面的白話訊息。
         }
+
+        return YSCwciErrorFacts::plain($facts) . ($kept ? self::recordedNote() : '');
     }
 
     /**
-     * 下載時有資料表讀不出來：哪一張表、錯誤碼記進錯誤紀錄（不寫原文），回傳要丟的例外。
-     * 檔尾沒有簽章，頁面說明下載不完整，還原不收。
+     * 下載時有資料表讀不出來：哪一張表、錯誤碼記進錯誤紀錄（不寫原文），回傳要丟的例外（訊息也寫哪一張、什麼原因）。
+     * 檔尾沒有簽章，還原不收；頁面把檔尾寫的原因顯示出來。
      */
     private function dumpReadFailed(string $table): RuntimeException
     {
         global $wpdb;
 
-        $facts = YSCwciErrorFacts::fromText((string)$wpdb->last_error);
+        $facts = YSCwciErrorFacts::fromText((string)$wpdb->last_error, $table, self::dbErrno());
         $facts['tables'] = [$table];
-        try {
-            // last_error 只有文字，錯誤號要向連線拿。
-            $number = isset($wpdb->dbh) && $wpdb->dbh instanceof \mysqli ? mysqli_errno($wpdb->dbh) : 0;
-            if ($number > 0) {
-                $facts['codes'] = array_values(array_unique(array_merge([(string)$number], $facts['codes'])));
-            }
-        } catch (\Throwable $e) {
-            // 拿不到錯誤號就只記表名。
-        }
-        $this->logDumpStopped(self::LOG_DUMP_READ, $facts);
+        $why = $this->logDumpStopped(self::LOG_DUMP_READ, $facts);
 
-        return new RuntimeException(__('讀取資料表時資料庫回報錯誤，備份沒有完成。', 'ys-cart-woocommerce-import'));
+        return new RuntimeException(__('備份沒有完成，有資料表讀不出來。', 'ys-cart-woocommerce-import') . $why);
     }
 
-    /** @param array{codes?: list<string>, tables?: list<string>, columns?: list<string>} $facts */
-    private function logDumpStopped(string $sentence, array $facts): void
+    /**
+     * @param array{exception?: string, codes?: list<string>, tables?: list<string>, columns?: list<string>, at?: string} $facts
+     * @return string 同 logRestoreError()
+     */
+    private function logDumpStopped(string $sentence, array $facts): string
     {
+        $kept = false;
         try {
-            (new ErrorRepository())->record(0, 'backup_download', '', $sentence . YSCwciErrorFacts::describe($facts));
+            $kept = (new ErrorRepository())->record(0, 'backup_download', '', $sentence . YSCwciErrorFacts::describe($facts));
         } catch (\Throwable $e) {
             // 錯誤表寫不進去不影響停止下載。
         }
+
+        return YSCwciErrorFacts::plain($facts) . ($kept ? self::recordedNote() : '');
+    }
+
+    /** 下載途中非預期的錯誤（不是我方丟的）：記一筆，回傳給店家看的那一句。 */
+    public function dumpBroke(\Throwable $e): string
+    {
+        return __('備份沒有完成。', 'ys-cart-woocommerce-import') . $this->logDumpStopped(self::LOG_DUMP_UNEXPECTED, YSCwciErrorFacts::fromThrowable($e));
     }
 
     /** 伺服器開了 NO_BACKSLASH_ESCAPES，或連線字元集不安全時，字串的解讀方式和白名單不同，不還原（在第一個查詢之前）。 */
@@ -1015,8 +1065,11 @@ final class SqlBackupManager
         $wpdb->last_error = '';
         $names = (array)$wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', $like));
         if ((string)$wpdb->last_error !== '') {
-            $this->lastDbError = (string)$wpdb->last_error;
-            throw new RuntimeException(__('讀取資料表清單時資料庫回報錯誤，已停止，資料沒有變動。請再試一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import'));
+            // 這裡就記一筆；還原途中讀不出來時，swapIn() 不用再記一次（所以不設 lastDbError）。
+            $why = $this->restoring
+                ? $this->logRestoreError(self::LOG_TABLE_LIST, YSCwciErrorFacts::fromText((string)$wpdb->last_error, '', self::dbErrno()))
+                : $this->logDumpStopped(self::LOG_TABLE_LIST, YSCwciErrorFacts::fromText((string)$wpdb->last_error, '', self::dbErrno()));
+            throw new RuntimeException(__('讀取資料表清單時資料庫回報錯誤，已停止，資料沒有變動。請再試一次；一再發生請洽主機商。', 'ys-cart-woocommerce-import') . $why);
         }
 
         return array_values(array_map('strval', $names));

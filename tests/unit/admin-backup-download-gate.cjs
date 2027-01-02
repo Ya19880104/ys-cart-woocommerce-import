@@ -49,14 +49,15 @@ function fixture(replies) {
     const queue = Array.isArray(replies) ? [...replies] : [replies];
     const state = { status: '', fetches: [], saved: [], clicks: 0, anchor: null };
     const submit = element();
-    const wizardNext = element();
-    const wizardLog = element();
-    const wizardEl = element({ querySelector: (sel) => (sel === '[data-wz-log]' ? wizardLog : null) });
+    const stepLog = element();
+    const stepWait = element();
+    const stepDirect = element();
+    const stepEl = element({ querySelector: (sel) => ({ '[data-ys-cwci-backup-log]': stepLog, '[data-ys-cwci-backup-wait]': stepWait, '[data-ys-cwci-backup-fallback]': stepDirect })[sel] || null });
     const restoreResult = element();
     const restoreForm = element({ querySelector: (sel) => (sel === '[data-ys-cwci-restore-submit]' ? submit : null) });
-    const root = element({ querySelectorAll: (sel) => (sel === '[data-wz="backup"]' ? [wizardNext] : []) });
+    const root = element({ querySelectorAll: () => [] });
     const manualLink = element({ disabled: false });
-    const wizardLink = element({ disabled: false, closest: (sel) => (sel === '[data-ys-cwci-wizard]' ? wizardEl : null) });
+    const stepLink = element({ disabled: false, closest: (sel) => (sel === '[data-ys-cwci-backup]' ? stepEl : null) });
     const context = {
         window: {
             ysCwciAdmin: { nonce: 'n0nce' },
@@ -73,7 +74,7 @@ function fixture(replies) {
             return next;
         },
         setTimeout: (fn) => { fn(); return 0; },
-        root, restoreForm, restoreResult,
+        root, restoreForm, restoreResult, logBody: null,
         backupDownloadUrl: 'https://ps080.test/wp-json/ys-cart-wc-import/v1/backups/download?_wpnonce=n0nce',
         backupDownloadedThisPage: false,
         setStatus: (message) => { state.status = message; },
@@ -82,7 +83,7 @@ function fixture(replies) {
     };
     vm.createContext(context);
     vm.runInContext(actual, context);
-    return { context, state, submit, wizardNext, wizardLog, restoreResult, manualLink, wizardLink, gate: () => context.backupDownloadedThisPage };
+    return { context, state, submit, stepLog, stepWait, stepDirect, restoreResult, manualLink, stepLink, gate: () => context.backupDownloadedThisPage };
 }
 
 // 外層點擊處理（含設定下載連結網址）。只認 [名稱] 與 [名稱="值"] 兩種屬性選擇器。
@@ -102,13 +103,14 @@ function node(attrs, extra = {}) {
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 50); });
 function clickFixture(reply) {
     const gateSource = slice('    const showRestoreResult =', '    const restoreUpload = async');
-    const clickSource = slice("    root.addEventListener('click', (event) => {", '    if (restoreForm) {');
+    // 第一個 root 點擊處理（下載、報告、存放位置那些）；步驟按鈕另外有一個。
+    const clickStart = source.indexOf("    root.addEventListener('click', (event) => {");
+    const clickSource = source.slice(clickStart, source.indexOf('    if (restoreForm) {', clickStart));
     const state = { status: '', fetches: [], saved: [], clicks: 0, anchor: null, handler: null };
     const submit = node({ 'data-ys-cwci-restore-submit': '' });
-    const wizardNext = node({ 'data-wz': 'backup' });
     const normal = node({ 'data-ys-cwci-backup-download': '' }, { disabled: false });
     const direct = node({ 'data-ys-cwci-backup-direct': '' }, { disabled: false });
-    const all = [submit, wizardNext, normal, direct];
+    const all = [submit, normal, direct];
     const restoreResult = element();
     const restoreForm = element({ querySelector: (sel) => (matches(submit, sel) ? submit : null) });
     const root = element({
@@ -126,9 +128,10 @@ function clickFixture(reply) {
         },
         fetch: async (url, options) => { state.fetches.push({ url, options }); return reply; },
         setTimeout: (fn) => { fn(); return 0; },
-        root, restoreForm, restoreResult,
+        root, restoreForm, restoreResult, logBody: null,
         backupDownloadUrl: 'https://ps080.test/wp-json/ys-cart-wc-import/v1/backups/download?_wpnonce=n0nce',
         backupDownloadedThisPage: false,
+        flow: null,
         setStatus: (message) => { state.status = message; },
         setBusy: (n, busy) => { if (n) { n.disabled = busy; } },
         escapeHtml: (value) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;'),
@@ -140,17 +143,18 @@ function clickFixture(reply) {
         if (typeof state.handler === 'function') { state.handler(event); }
         return event;
     };
-    return { context, state, submit, wizardNext, normal, direct, click, gate: () => context.backupDownloadedThisPage };
+    return { context, state, submit, normal, direct, click, gate: () => context.backupDownloadedThisPage };
 }
 
 async function run(f, link) {
     if (typeof f.context.subject.downloadBackup !== 'function') { return false; }
-    await f.context.subject.downloadBackup(link);
+    f.answer = await f.context.subject.downloadBackup(link);
     return true;
 }
 
-const locked = (f) => f.gate() === false && f.submit.disabled === true && f.wizardNext.disabled === true;
-const unlocked = (f) => f.gate() === true && f.submit.disabled === false && f.wizardNext.disabled === false;
+// 回傳值給備份那一步用：真的存好檔案才會自己到下一步。
+const locked = (f) => f.gate() === false && f.submit.disabled === true && f.answer === false;
+const unlocked = (f) => f.gate() === true && f.submit.disabled === false && f.answer === true;
 const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
 
 (async () => {
@@ -181,6 +185,11 @@ const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
     ran = await run(f, f.manualLink);
     check(ran && locked(f) && nothingSaved(f) && f.restoreResult.innerHTML.includes('不完整'), 'HTTP 200 with an incomplete dump keeps the gate locked and saves nothing');
 
+    f = fixture(response(200, `${BODY.slice(0, 80)}\n-- BACKUP INCOMPLETE\n-- ys-cwci-reason: 讀不出來，備份沒有完成。資料表 wp_<b>：這張資料表壞了（錯誤碼 1194）。${'補'.repeat(300)}\n`, DISPOSITION));
+    ran = await run(f, f.manualLink);
+    check(ran && locked(f) && nothingSaved(f) && f.restoreResult.innerHTML.includes('資料表 wp_&lt;b&gt;：這張資料表壞了（錯誤碼 1194）') && !f.restoreResult.innerHTML.includes('不完整'),
+        'a dump that stopped half way shows the reason the server wrote at its end');
+
     // 5. HTTP 200、有完成標記，但不是目前的 v2 簽章行（或少了簽章行）
     f = fixture([response(200, `${BODY}-- ys-cwci-sig: v1 ${HEX}\n`, DISPOSITION), response(200, BODY, DISPOSITION)]);
     ran = await run(f, f.manualLink);
@@ -188,7 +197,7 @@ const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
     ran = ran && await run(f, f.manualLink);
     check(ran && v1Locked && locked(f) && nothingSaved(f), 'HTTP 200 without a current v2 signature line keeps the gate locked');
 
-    // 6. HTTP 200 而且內容完整：存檔一次（檔名取自 Content-Disposition），還原表單與精靈的下一步都解鎖
+    // 6. HTTP 200 而且內容完整：存檔一次（檔名取自 Content-Disposition），還原表單解鎖，備份那一步可以往下
     f = fixture(response(200, COMPLETE, DISPOSITION));
     ran = await run(f, f.manualLink);
     const blob = f.state.saved[0];
@@ -196,7 +205,7 @@ const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
     check(ran && unlocked(f) && f.state.saved.length === 1 && f.state.clicks === 1 && savedText === COMPLETE
         && f.state.anchor && f.state.anchor.download === 'ys-cwci-backup-20261129-034500.sql' && f.state.anchor.href === 'blob:ps080'
         && f.state.status.includes('下載完成'),
-    'HTTP 200 with a complete v2-signed dump saves the file once and unlocks the restore form and the wizard step');
+    'HTTP 200 with a complete v2-signed dump saves the file once, unlocks the restore form and lets the backup step go on');
 
     // 7. 連不上伺服器（fetch 丟 TypeError）：白話原因，不顯示瀏覽器的英文錯誤
     f = fixture(new TypeError('Failed to fetch'));
@@ -217,22 +226,21 @@ const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
     ran = ran && await run(f, f.manualLink);
     check(ran && firstOpen && locked(f) && f.state.saved.length === 1, 'a later refused download locks the gate again');
 
-    // 10. 精靈的下載按鈕：失敗原因寫進精靈的訊息區；成功時精靈的下一步解鎖
+    // 10. 備份那一步的下載鈕：失敗原因寫在那一步裡，並給大型資料庫的下載；成功時不寫紅字
     f = fixture([response(409, JSON.stringify({ code: 'wp_die', message: overlap, data: { status: 409 } })), response(200, COMPLETE, DISPOSITION)]);
-    ran = await run(f, f.wizardLink);
-    const wizardRefused = locked(f) && f.wizardLog.hidden === false && f.wizardLog.innerHTML.includes('重疊') && f.restoreResult.innerHTML === '';
-    ran = ran && await run(f, f.wizardLink);
-    check(ran && wizardRefused && unlocked(f) && f.wizardLog.innerHTML.includes('下載完成'), 'wizard download shows its reason in the wizard and unlocks only after success');
+    ran = await run(f, f.stepLink);
+    const stepRefused = locked(f) && f.stepLog.hidden === false && f.stepLog.innerHTML.includes('重疊') && f.stepDirect.hidden === false && f.stepWait.hidden === true && f.restoreResult.innerHTML === '';
+    ran = ran && await run(f, f.stepLink);
+    check(ran && stepRefused && unlocked(f) && f.stepLog.hidden === true && f.stepDirect.hidden === true, 'the backup step shows the reason and the large-database link in place, and goes on only after success');
 
     // 11. 點擊處理：攔下連結導覽、交給 downloadBackup；不再在點擊時就解鎖
     const rootClick = slice('        if (backupDownloadLink) {', '        if (storageRecheckButton) {');
     check(rootClick.includes('event.preventDefault()') && rootClick.includes('downloadBackup(backupDownloadLink)') && !rootClick.includes('markBackupDownloaded')
         && !/backupDownloadedThisPage\s*=\s*true/.test(rootClick),
     'click on a download link prevents navigation and starts the checked download instead of unlocking');
-    const wizardClick = slice("            if (event.target.closest('[data-wz-backup-download]')) {", "            const btn = event.target.closest('[data-wz]');");
-    check(!wizardClick.includes('disabled = false'), 'wizard click handler no longer enables the next button on click');
-    check(!source.includes('markBackupDownloaded') && /data-wz="backup" \$\{backupDownloadedThisPage \? '' : 'disabled'\}/.test(source),
-        'no click-time unlock helper remains; the wizard step still renders from the gate state');
+    check(/if \(saved && flow && backupStepOf\(backupDownloadLink\)\) \{\s*flow\.backedUp\('saved'\);/.test(rootClick), 'the backup step goes on only when the download reports a saved file');
+    check(!source.includes('markBackupDownloaded') && source.split("backedUp('saved')").length === 2,
+        'no click-time unlock helper remains; nothing else marks the backup as saved');
 
     // ── 只下載、不解鎖還原的備援連結（大型資料庫用，瀏覽器直接存檔） ──
     // 執行 admin.js 實際的外層點擊處理與設定連結網址的程式，和上面的下載關卡程式放在同一個環境。
@@ -241,7 +249,7 @@ const nothingSaved = (f) => f.state.saved.length === 0 && f.state.clicks === 0;
     const directEvent = c.click(c.direct);
     await settle();
     check(typeof c.state.handler === 'function' && hrefOk && directEvent.defaultPrevented === false && c.state.fetches.length === 0
-        && c.state.saved.length === 0 && c.gate() === false && c.submit.disabled === true && c.wizardNext.disabled === true,
+        && c.state.saved.length === 0 && c.gate() === false && c.submit.disabled === true,
     'direct-download link keeps the browser stream (no preventDefault, no fetch) on the same URL and does not unlock restore');
     const normalEvent = c.click(c.normal);
     await settle();

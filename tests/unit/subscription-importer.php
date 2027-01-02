@@ -142,6 +142,9 @@ namespace YangSheep\Ecommerce\Models {
         public static array $rows = [];
         public static array $readBacks = [];
         public static bool $findThrows = false;
+        /** the core adds its subscription columns over several requests after an update; the gate refuses until then */
+        public static bool $schemaReady = true;
+        public static function resume_schema_ready(): bool { return self::$schemaReady; }
         public static function find(int $id): ?object {
             self::$readBacks[] = $id;
             if (self::$findThrows) { throw new \RuntimeException('find exploded SQLSTATE secret-detail'); }
@@ -282,7 +285,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciLineOptions.php',
-        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
+        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -315,7 +318,7 @@ namespace {
         $db->seed('payment_token', '77', 55, ['last4' => '4242', 'gateway_id' => 'cwtpfw']);
         Sub::$created = []; Sub::$existing = null; Sub::$existingAfterFailure = null; Sub::$failCreate = false; Sub::$findCalls = []; Sub::$nextId = 700;
         Sub::$createdAt = []; Sub::$clockAfterFind = null; unset($GLOBALS['clock']);
-        Sub::$rows = []; Sub::$readBacks = []; Sub::$findThrows = false;
+        Sub::$rows = []; Sub::$readBacks = []; Sub::$findThrows = false; Sub::$schemaReady = true;
         \YangSheep\Ecommerce\Models\YSProduct::$types = [400 => 'subscription']; \YangSheep\Ecommerce\Models\YSProduct::$finds = [];
         \YangSheep\Ecommerce\Models\YSProduct::$managed = ['variable', 'subscription']; \YangSheep\Ecommerce\Models\YSProduct::$typeAsks = [];
         PackageReader::$rows = [subRow()]; PackageReader::$entries = [];
@@ -529,9 +532,9 @@ namespace {
         $ctx = json_decode((string)($summaryRow['context_json'] ?? ''), true);
         $fieldRows[(string)($ctx['field'] ?? '')] = $ctx['counts'] ?? null;
     }
-    check(array_keys($fieldRows) === ['shipping_method', 'pickup_store', 'recipient', 'line_options', 'fulfillment_bind', 'renewal_shipping_fixed'] && ($fieldRows['recipient'] ?? null) === ['missing' => 2]
-        && ($fieldRows['renewal_shipping_fixed'] ?? null) === ['core_fixed_missing' => 1],
-        'the last batch writes one summary row per field for the rows it mapped, recipient included');
+    check(array_keys($fieldRows) === ['shipping_method', 'pickup_store', 'recipient', 'line_options', 'fulfillment_bind', 'renewal_shipping_fixed', 'first_period'] && ($fieldRows['recipient'] ?? null) === ['missing' => 2]
+        && ($fieldRows['renewal_shipping_fixed'] ?? null) === ['core_fixed_missing' => 1] && ($fieldRows['first_period'] ?? null) === [],
+        'the last batch writes one summary row per field for the rows it mapped, recipient included, and always one for the short first periods');
     check(($fieldRows['fulfillment_bind'] ?? null) === ['core_bind_missing' => 2], 'O3 the created and the existing row are both counted as not bound by this core');
     $db = freshDb(); PackageReader::$rows = [subRow(), subRow(['source_id' => '502'])];
     $result = runBatch([], ['offset' => 1, 'success' => 1, 'errors' => 0]);
@@ -633,8 +636,9 @@ namespace {
         'G12 nothing is mapped and the next row is not read: the batch stops at the refused row');
     $job = $db->jobUpdates[count($db->jobUpdates) - 1] ?? [];
     check(($result['stopped'] ?? null) === true && ($result['done'] ?? null) === false && ($result['status'] ?? '') === 'import_gate_hold_rejected'
-        && ($result['processed'] ?? 0) === 1 && ($result['success'] ?? -1) === 0 && str_contains((string)($result['message'] ?? ''), 'hold_rejected'),
-        'G13 the batch returns a stop for a manual check, not a finished or failed job');
+        && ($result['processed'] ?? 0) === 1 && ($result['success'] ?? -1) === 0
+        && str_contains((string)($result['message'] ?? ''), '請看匯入報告裡寫「沒能放進匯入閘門」的那一列') && preg_match('/[a-z]+_[a-z]+/', (string)($result['message'] ?? '')) !== 1,
+        'G13 the batch returns a stop for a manual check, not a finished or failed job; the sentence on the page carries no code');
     check(($job['error_count'] ?? 0) === 1 && (json_decode((string)($job['cursor_json'] ?? ''), true)['offset'] ?? 0) === 1,
         'G14 the refused row counts as an error and the cursor moves past it');
     $db = freshDb(); PackageReader::$rows = [subRow(['source_id' => '500']), subRow(), subRow(['source_id' => '502'])]; Gate::$holdAnswers = [null, $notFresh];
@@ -662,6 +666,48 @@ namespace {
     $ctx = $ctxOf($db);
     check(($ctx['trash'] ?? '') === 'not_trashed' && ($ctx['trash_code'] ?? '') === 'trash_exception' && !str_contains(json_encode($db->errors) ?: '', 'secret-detail'),
         'G18 a trash exception is reported by code only');
+
+    // The gate took the row but could not note which import it came from: it is safe where it is, and a rerun goes on with it.
+    $unrecorded = ['success' => false, 'code' => 'import_gate_ref_unrecorded', 'message' => 'x', 'http_status' => 503, 'facts' => ['subscription_id' => 701]];
+    $db = freshDb(); Gate::$holdAnswer = $unrecorded;
+    $result = runBatch();
+    $ctx = $ctxOf($db); $step = (string)($ctx['next_step'] ?? '');
+    check(Trash::$deletes === [] && ($ctx['trash'] ?? '') === 'kept_in_gate' && (lastReport($db)['message'] ?? '') === 'hold_rejected:import_gate_ref_unrecorded' && !isset($db->maps['fp|subscription|501'])
+        && ($result['stopped'] ?? null) === true, 'U1 held but the import reference was not recorded: the row stays in the gate, the batch stops');
+    check(str_contains($step, '留在匯入閘門') && str_contains($step, '用「忽略已匯入」把同一份套件再匯一次') && str_contains($step, '先不要按「放行」')
+        && str_contains((string)($result['message'] ?? ''), '這次剛建立的這筆留在匯入閘門裡，不會扣款') && str_contains($step, '這筆留在匯入閘門裡'), 'U1 the report and the stop say where it is and what to do: ' . $step);
+    $stop = (string)($result['message'] ?? '');
+    check(str_starts_with($stop, 'Woo 訂閱 501（YS CART 訂閱 #701）匯入到一半就停下') && !str_contains($stop, '沒能放進') && str_contains($stop, '先不要按「放行」') && str_contains($stop, '寫「這筆留在匯入閘門裡」的那一列')
+        && preg_match('/[a-z]+_[a-z]+/', $stop) !== 1, 'U1 the stop does not say that it was not put in the gate and then that it is in there: ' . $stop);
+    Sub::$existing = Sub::find(701); Gate::$holdAnswer = ['success' => true, 'code' => 'import_gate_already_held', 'message' => 'held', 'facts' => []];
+    $createdBefore = count(Sub::$created);
+    runBatch();
+    check(count(Sub::$created) === $createdBefore && (int)($db->maps['fp|subscription|501']->target_id ?? 0) === 701 && str_starts_with((string)(lastReport($db)['message'] ?? ''), 'adopted'),
+        'U2 importing the same package again goes on with that row: mapped, no second subscription');
+    $db = freshDb(); Gate::$holdAnswer = $unrecorded; Sub::$rows = [701 => (object)['id' => 701, 'status' => 'suspended', 'hold_reason' => 'paused', 'pause_source' => null, 'pause_actor_id' => null, 'soft_deleted_at' => null]];
+    runBatch();
+    check(Trash::$deletes === [[701]] && ($ctxOf($db)['trash'] ?? '') === 'trashed', 'U3 the read back says it is not in the gate: it goes to the trash, the customer could resume it');
+    $unavailable = ['success' => false, 'code' => 'import_gate_unavailable', 'message' => 'x', 'http_status' => 503, 'facts' => []];
+    $db = freshDb(); Gate::$holdAnswer = $unavailable;
+    runBatch();
+    $step = (string)($ctxOf($db)['next_step'] ?? '');
+    check(Trash::$deletes === [[701]] && str_contains($step, '再匯一次也不會重新建立') && str_contains($step, '交給技術人員') && !str_contains($step, '請再匯一次'), 'U4 a row in the trash: the next step does not promise that importing again brings it back: ' . $step);
+    foreach ([$unrecorded, $unavailable] as $answer) {
+        $db = freshDb(); Sub::$existing = (object)['id' => 650]; Gate::$holdAnswer = $answer;
+        runBatch();
+        check(Trash::$deletes === [] && ($ctxOf($db)['trash'] ?? '') === 'not_attempted' && str_contains((string)($ctxOf($db)['next_step'] ?? ''), '用「忽略已匯入」把同一份套件再匯一次'),
+            "U5 {$answer['code']} on a row that was there before: importing again tries it again");
+    }
+    // The core has not finished its tables: nothing is created, so importing again later works.
+    $db = freshDb(); Sub::$schemaReady = false; $notice = '';
+    try { runBatch(); } catch (\RuntimeException $e) { $notice = $e->getMessage(); }
+    check($notice !== '' && defined(GateAdapter::class . '::TABLE_NOT_READY') && $notice === GateAdapter::TABLE_NOT_READY && str_contains($notice, '等幾分鐘') && Sub::$created === [] && Gate::$holds === [] && Trash::$deletes === [] && $db->errors === [],
+        'U6 the subscription table is still being updated: the batch is refused before anything is created, and says to wait');
+    Sub::$schemaReady = true; runBatch();
+    check(count(Sub::$created) === 1 && isset($db->maps['fp|subscription|501']), 'U6 the same package imports once it is ready');
+    $db = freshDb(); Sub::$schemaReady = false;
+    $result = runBatch(['dry_run' => true]);
+    check(($result['done'] ?? null) === true && Sub::$created === [], 'U7 a check run writes nothing and goes on');
 
     // Adopted or already mapped rows were not created by this request: never trashed, but the batch still stops.
     $db = freshDb(); Sub::$existing = (object)['id' => 650]; Gate::$holdAnswer = $notFresh;

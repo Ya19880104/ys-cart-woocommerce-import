@@ -11,8 +11,10 @@ use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Jobs\JobRunner;
 use YangSheep\YsCartWooImport\Jobs\YSCwciMailGuard;
 use YangSheep\YsCartWooImport\Rest\YSCwciImportOptions;
+use YangSheep\YsCartWooImport\Security\YSCwciSitePaths;
 use YangSheep\YsCartWooImport\Subscriptions\YSCwciImportGate;
 use YangSheep\YsCartWooImport\Subscriptions\YSCwciRebuildJob;
+use YangSheep\YsCartWooImport\Subscriptions\YSCwciSubscriptionMapper;
 use YangSheep\YsCartWooImport\Tokens\YSCwciTokenEnvelope;
 use YangSheep\YsCartWooImport\Tokens\YSCwciTokenEnvelopeException;
 use YangSheep\YsCartWooImport\Tokens\YSCwciTokenImporter;
@@ -37,7 +39,7 @@ use YangSheep\YsCartWooImport\YsCart\YSCwciNameRepair;
  * 安全規則：
  * - 口令用不回顯的輸入，或 --password-stdin 從標準輸入讀第一行；不收指令參數的值與環境變數
  *   （參數會留在 shell 歷史與行程列表，環境變數也看得到）。
- * - 金鑰檔與封包檔只寫到網站目錄外、不覆蓋既有檔、權限 0600。
+ * - 金鑰檔與封包檔只寫到網站根目錄外（WordPress 裝在子目錄時，上層也算網站；見 YSCwciSitePaths）、不覆蓋既有檔、權限 0600。
  * - 輸出只有數量、指紋、雜湊與原因碼；token 不印、不記錄、不寫進工作報告。
  */
 final class YSCwciTokenCommand
@@ -45,7 +47,7 @@ final class YSCwciTokenCommand
     private const HINTS = [
         'out_missing' => 'Give --out=<file>.',
         'out_dir_missing' => 'The folder for --out does not exist.',
-        'out_inside_site' => 'Write the file outside the WordPress folder.',
+        'out_inside_site' => 'Write the file outside the website folder: anything under the website root, or reached through a link from it, can be read from the web.',
         'out_exists' => 'The file already exists. Choose a new name.',
         'out_write_failed' => 'The file could not be written.',
         'passphrase_mismatch' => 'The two passphrases differ.',
@@ -115,7 +117,7 @@ final class YSCwciTokenCommand
      * ## OPTIONS
      *
      * --out=<file>
-     * : Where to write the key file. Must be outside the WordPress folder and must not exist yet.
+     * : Where to write the key file. Must be outside the website folder (not only the WordPress folder) and must not exist yet.
      *
      * [--password-stdin]
      * : Read the passphrase from the first line of standard input instead of asking (asked once, not twice).
@@ -167,7 +169,7 @@ final class YSCwciTokenCommand
      * : Recipient fingerprint printed by token-key-create, received through a different channel than the key.
      *
      * --out=<file>
-     * : Where to write the package. Must be outside the WordPress folder and must not exist yet.
+     * : Where to write the package. Must be outside the website folder (not only the WordPress folder) and must not exist yet.
      *
      * [--gateway=<id>]
      * : WooCommerce payment method id.
@@ -350,9 +352,14 @@ final class YSCwciTokenCommand
             $jobs->fail($jobId, 'refused:' . $result['reason']);
             $this->fail($result['reason']);
         }
+        // 卡片不分批，張數在這裡一次寫回工作紀錄（後台的工作紀錄照這些數字與這句話顯示）。
+        $counts = $result['counts'];
+        $blocked = (int)($counts['blocked'] ?? 0);
+        $total = (int)array_sum($counts);
+        $jobs->updateProgress($jobId, ['total_count' => $total, 'processed_count' => $total, 'success_count' => $total - $blocked, 'error_count' => $blocked,
+            'cursor_json' => wp_json_encode(['note' => YSCwciTokenImporter::summary($counts, $dryRun)])]);
         $jobs->complete($jobId);
 
-        $counts = $result['counts'];
         \WP_CLI::log('Job: ' . $jobId);
         \WP_CLI::log('Package id: ' . $packageId);
         \WP_CLI::log('Mode: ' . ($dryRun ? 'dry run' : 'import'));
@@ -476,6 +483,10 @@ final class YSCwciTokenCommand
      * Before asking (and with --yes), it lists how many of the given subscriptions are due on the next hourly run after
      * release, each with its next payment date, the amount each period (next amount plus renewal shipping) and whether
      * the saved card is charged or a manual renewal order is created, then the total per currency.
+     * It also lists the subscriptions whose paid first period is shorter than one billing period (the source site moved the
+     * first renewal forward): each is charged once, and its line says when, worked out from the YS CART subscription settings.
+     * A next payment date less than one day after the start is moved to one day after the start, the earliest next payment
+     * date the target site takes once the first period is paid; both times are printed.
      * A subscription whose product ships is refused
      * (fulfillment_missing) until its delivery details are bound, because its renewals would create no order.
      * The import binds them when the core supports it; the refusal names the last bind result from the import report.
@@ -527,7 +538,7 @@ final class YSCwciTokenCommand
 
         // 只認單純的旗標（WP-CLI 給 true）；--accept-shipping-diff=no 之類的值不算確認。
         $acceptShipping = ($assoc['accept-shipping-diff'] ?? false) === true;
-        // 放行前清單：放行後下一個整點排程就會收款的筆數、每筆的日期與金額（--yes 也照印）；
+        // 放行前清單：放行後下一次每小時排程就會收款的筆數、每筆的日期與金額（--yes 也照印）；
         // 日期還沒到、但在核心提前開續約單的天數以內的另一行（讀不到核心的訂閱設定時印一句請先看設定）。
         $timing = YSCwciImportGate::renewalTiming();
         $due = [];
@@ -547,6 +558,10 @@ final class YSCwciTokenCommand
             \WP_CLI::log($line);
         }
         \WP_CLI::log(self::soonLine($soon, count($ids), $timing));
+        foreach (self::firstPeriodLines(array_filter(array_map(static fn (int $id): ?array => YSCwciImportGate::firstPeriodShown($id),
+            array_combine(array_keys($ids), array_keys($ids)))), count($ids), $timing) as $line) {
+            \WP_CLI::log($line);
+        }
         \WP_CLI::confirm(sprintf(
             'Release %d imported subscription(s)? %d of them are due on the next hourly run (listed above). Each keeps its imported next payment date. Missed periods are not collected: a date that has passed by at most one period is charged on the next hourly run, for that one period only; one more than a period behind is not released. Check on the source site that these periods were not charged there.%s',
             count($ids),
@@ -712,7 +727,7 @@ final class YSCwciTokenCommand
     }
 
     /**
-     * 放行行尾的下次扣款日說明：落後不超過一期（這一期下一個整點扣）、匯入時從 Woo 原日期推過的（兩個日期）。
+     * 放行行尾的下次扣款日說明：落後不超過一期（這一期下一次每小時排程扣）、匯入時從 Woo 原日期推過的（兩個日期）。
      * 還沒到、落後超過一期（說明已在訊息裡）、讀不懂的不加。
      */
     private static function scheduleNote(mixed $schedule): string
@@ -732,7 +747,7 @@ final class YSCwciTokenCommand
     }
 
     /**
-     * 放行前清單的文字：放行後下一個整點排程就會收款的筆數，每筆的下次扣款日、每期金額（商品金額＋續約運費）與收法，
+     * 放行前清單的文字：放行後下一次每小時排程就會收款的筆數，每筆的下次扣款日、每期金額（商品金額＋續約運費）與收法，
      * 最後按幣別加總；金額讀不出的印 ?、另外數。
      *
      * @param array<int, array{next_payment_date: string, amount: string, amount_cents: int|null, currency: string, manual: bool}> $due
@@ -754,7 +769,52 @@ final class YSCwciTokenCommand
     }
 
     /**
-     * 放行前清單的另一行：日期還沒到、但在核心提前開續約單的天數以內的（下一個整點排程就開續約單，開單後照設定的天數扣款），
+     * 放行前清單：首期還沒滿一期就要扣款的（YSCwciImportGate::firstPeriodShown()），每筆寫下次扣款日與照訂閱設定哪時候扣款；
+     * 離開始日不到 1 天、改成開始日＋1 天的寫舊站、新站兩個時間與晚多久。沒有就不印。
+     *
+     * @param array<int, array{start: string, from: string, next_payment_date: string}> $shown
+     * @param array{lead: int, delay: int, anchored: bool}|null $timing
+     * @return list<string>
+     */
+    private static function firstPeriodLines(array $shown, int $total, ?array $timing): array
+    {
+        if ($shown === []) {
+            return [];
+        }
+        $lines = [sprintf('First renewal less than one billing period after the start: %d of %d subscription(s). Each is charged once, for the same amount:', count($shown), $total)];
+        foreach ($shown as $id => $one) {
+            $minutes = intdiv(max(0, (int)strtotime($one['next_payment_date'] . ' UTC') - (int)strtotime($one['from'] . ' UTC')), 60);
+            $lines[] = ($one['from'] === $one['next_payment_date']
+                ? sprintf('  #%d starts %s, next payment date %s as on the source site', $id, $one['start'], $one['next_payment_date'])
+                : sprintf('  #%d source site %s, target site %s (%dh %dm later: less than one day after the start %s, and the target site takes a next payment date one day after the start at the earliest)',
+                    $id, $one['from'], $one['next_payment_date'], intdiv($minutes, 60), $minutes % 60, $one['start'])) . ': ' . self::chargeTime($one['next_payment_date'], $timing) . '.';
+        }
+
+        return $lines;
+    }
+
+    /**
+     * 照訂閱設定，這一期哪時候建續約訂單、哪時候扣款（YSCwciSubscriptionMapper::chargePlan()）。
+     *
+     * @param array{lead: int, delay: int, anchored: bool}|null $timing
+     */
+    private static function chargeTime(string $due, ?array $timing): string
+    {
+        if ($timing === null) {
+            return 'the YS CART subscription settings decide the day it is charged';
+        }
+        $plan = YSCwciSubscriptionMapper::chargePlan($due, $timing, current_time('mysql'));
+        $from = ' on the first hourly run after ' . ($plan['begun'] ? 'release' : ($timing['anchored'] ? $plan['charge'] : $plan['build']));
+
+        return match (true) {
+            $timing['anchored'] => 'charged' . $from,
+            $timing['delay'] === 0 => 'renewal order created and charged' . $from,
+            default => 'renewal order created' . $from . sprintf(', charged %d day(s) later', $timing['delay']),
+        };
+    }
+
+    /**
+     * 放行前清單的另一行：日期還沒到、但在核心提前開續約單的天數以內的（下一次每小時排程就開續約單，開單後照設定的天數扣款），
      * 筆數與按幣別的加總。讀不到核心的訂閱設定時改印一句，請操作的人先看後台訂閱設定。
      *
      * 扣款時間照核心的算法：錨定到期日（兩個設定都沒存過的 3.0.6 起核心）是到期日－提前天數＋延遲天數（已過就開單當下），
@@ -934,17 +994,12 @@ final class YSCwciTokenCommand
         }
 
         $full = self::norm($dir) . '/' . $name;
-        $protected = [ABSPATH];
-        if (defined('WP_CONTENT_DIR')) {
-            $protected[] = (string)constant('WP_CONTENT_DIR');
+        $site = YSCwciSitePaths::fromWordPress();
+        if ($site->exposes($path) || $site->exposes($full)) {
+            $this->fail('out_inside_site');
         }
-        foreach ($protected as $root) {
-            $real = realpath($root);
-            if ($real !== false && self::inside($full, self::norm($real))) {
-                $this->fail('out_inside_site');
-            }
-        }
-        if (file_exists($full)) {
+        // 檔名本身是連結時（連結的目標還不存在也算），寫下去會落在別的地方。
+        if (file_exists($full) || is_link($full)) {
             $this->fail('out_exists');
         }
 
@@ -973,13 +1028,6 @@ final class YSCwciTokenCommand
         $path = rtrim(str_replace('\\', '/', $path), '/');
 
         return DIRECTORY_SEPARATOR === '\\' ? strtolower($path) : $path;
-    }
-
-    private static function inside(string $path, string $root): bool
-    {
-        $path = self::norm($path);
-
-        return $path === $root || str_starts_with($path, $root . '/');
     }
 
     private function fail(string $reason, string $detail = ''): never

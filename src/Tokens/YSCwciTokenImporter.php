@@ -128,6 +128,20 @@ final class YSCwciTokenImporter
         return ['status' => 'refused', 'reason' => $reason, 'counts' => $counts, 'reasons' => [], 'notes' => []];
     }
 
+    /**
+     * 工作紀錄那一列的一句話（寫在工作的 cursor note）：建了、沿用（新站已經有同一張）、擋下幾張；之前匯過的另外寫。
+     *
+     * @param array<string, int> $counts import() 回的 counts
+     */
+    public static function summary(array $counts, bool $dryRun): string
+    {
+        $n = static fn (string $key): int => (int)($counts[$key] ?? 0);
+
+        return ($dryRun ? sprintf('檢查結果：會建 %d 張、沿用 %d 張', $n('would_create'), $n('would_reuse')) : sprintf('建了 %d 張、沿用 %d 張', $n('created'), $n('reused')))
+            . sprintf('、擋下 %d 張', $n('blocked')) . ($n('existing') > 0 ? sprintf('、之前已經匯入過 %d 張', $n('existing')) : '') . '。'
+            . ($n('blocked') > 0 ? '擋下的原因請看匯入報告。' : '');
+    }
+
     /** @param array<string, int> $counts 碼 => 筆數 → 「碼=數,碼=數」 */
     private static function tally(array $counts): string
     {

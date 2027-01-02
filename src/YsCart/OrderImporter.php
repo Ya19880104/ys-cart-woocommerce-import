@@ -11,6 +11,7 @@ use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Database\MapRepository;
 use YangSheep\YsCartWooImport\Database\Transaction;
 use YangSheep\YsCartWooImport\Database\YSCwciFieldReport;
+use YangSheep\YsCartWooImport\Database\YSCwciOtherSource;
 use YangSheep\YsCartWooImport\Packages\PackageReader;
 use YangSheep\YsCartWooImport\YsCart\YSCwciOrderImportPolicy as Policy;
 
@@ -100,6 +101,9 @@ final class OrderImporter
     /** 覆蓋已匯入時保留新站改過的地址（工作選項 keep_new_site_address，預設不勾＝地址照舊站寫，見 guardAddresses()）。 */
     private bool $keepNewSiteAddress = false;
 
+    /** 店家確定要另外匯入第二個來源（工作選項 allow_other_source，見 missingEmail()）。 */
+    private bool $otherSources = false;
+
     public function importBatch(int $jobId, array $options, array $cursor, array $limits): array
     {
         if (!class_exists(self::YS_ORDER) || !class_exists(self::YS_PRODUCT)) {
@@ -130,6 +134,7 @@ final class OrderImporter
         $this->cancelUnpaidHistory = ($options['cancel_unpaid_history'] ?? false) === true;
         $this->issueBirthdayGift = ($options['issue_birthday_gift'] ?? false) === true;
         $this->keepNewSiteAddress = ($options['keep_new_site_address'] ?? false) === true;
+        $this->otherSources = ($options['allow_other_source'] ?? false) === true;
         $this->fields = new YSCwciFieldReport();
 
         // 首批時用 manifest 的 entity 計數設定進度條分母（單階段、可精準顯示 %）。
@@ -1073,7 +1078,7 @@ final class OrderImporter
         $billing = is_array($record['billing'] ?? null) ? $record['billing'] : [];
         $email = strtolower((string)($record['billing_email'] ?? $billing['email'] ?? ''));
         if ($email === '') {
-            $email = 'imported-order-' . (string)($record['source_id'] ?? wp_generate_uuid4()) . '@example.invalid';
+            $email = $this->missingEmail($mapRepo, $fingerprint, (string)($record['source_id'] ?? wp_generate_uuid4()));
         }
 
         $customer = (new CustomerImporter())->ensureCustomerForEmail($jobId, $fingerprint, $email, $billing, (string)($record['created_at'] ?? ''), $repair);
@@ -1083,6 +1088,20 @@ final class OrderImporter
         }
 
         return $customer;
+    }
+
+    /**
+     * 沒有 Email 的訂單，訪客會員用的信箱（收不到信）。兩個舊站的訂單編號會重複，第二個來源的要加來源記號，
+     * 不然兩張訂單會接到同一位會員；這個來源之前已經用沒有記號的建過，就照用。
+     */
+    private function missingEmail(MapRepository $maps, string $fingerprint, string $order): string
+    {
+        $plain = 'imported-order-' . $order . '@example.invalid';
+        if (!$this->otherSources || $maps->findLegacy($fingerprint, 'customer', 'email:' . $plain) !== null) {
+            return $plain;
+        }
+
+        return 'imported-order-' . $order . YSCwciOtherSource::mark($fingerprint) . '@example.invalid';
     }
 
     private function resolveItemTarget(string $fingerprint, array $item, int $placeholderProductId): array

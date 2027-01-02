@@ -38,6 +38,9 @@ if (!preg_match("#'/backups/download'[\\s\\S]{0,200}'methods' => 'GET'[\\s\\S]{0
 if (!preg_match("#'/backups/restore'[\\s\\S]{0,200}'methods' => 'POST'[\\s\\S]{0,200}Permission::class, 'databaseAdmin'#", $rest)) {
     $fail[] = '/backups/restore 要是 POST 並用 databaseAdmin';
 }
+if (!preg_match("#'/backups/errors'[\\s\\S]{0,200}'methods' => 'GET'[\\s\\S]{0,200}'databaseAdmin'#", $rest)) {
+    $fail[] = '/backups/errors 要是 GET 並用 databaseAdmin';
+}
 if (str_contains($rest, "'/backups/(?P<file>") || preg_match("#'/backups',\\s*\\[#", $rest)) {
     $fail[] = '不該再有伺服器端備份列表、刪除或依檔名下載／還原的路由';
 }

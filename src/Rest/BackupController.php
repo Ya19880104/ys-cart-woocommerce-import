@@ -8,6 +8,7 @@ defined('ABSPATH') || exit;
 use YangSheep\YsCartWooImport\Backups\SqlBackupManager;
 use YangSheep\YsCartWooImport\Database\ErrorRepository;
 use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
+use YangSheep\YsCartWooImport\Database\YSCwciErrorLog;
 
 /**
  * 0.8.0：SQL 備份只剩兩個動作。
@@ -16,7 +17,8 @@ use YangSheep\YsCartWooImport\Database\YSCwciErrorFacts;
  *
  * 路由用 Permission::databaseAdmin；這裡自己再核一次同一道 canManageDatabase()，
  * 單站要 manage_options、多站網路要 super admin，不吃 YS CART 核心的權限委派。
- * 還原失敗只回白話訊息；外掛錯誤表只記我方的句子與 YSCwciErrorFacts 取出的錯誤碼、表名、例外類別與位置，不記原文。
+ * 失敗時的訊息直接寫哪張資料表、什麼原因；外掛錯誤表只記我方的句子與 YSCwciErrorFacts 取出的錯誤碼、表名、例外類別與位置，
+ * 不記原文。那份紀錄用 errorLog() 讀，後台「錯誤紀錄」顯示。
  * 下載前先跑 SqlBackupManager::assertDumpable()，拒絕時用 wp_die 顯示白話原因（409）。
  * 連線字元集不安全時，同一道檢查也會拒絕下載。
  */
@@ -67,12 +69,53 @@ final class BackupController
         try {
             $manager->streamTo($handle);
         } catch (\Throwable $e) {
-            // 已經開始輸出，沒辦法改狀態碼；檔尾沒有簽章行，還原時會被擋下。
-            fwrite($handle, "\n-- BACKUP INCOMPLETE\n");
+            // 已經開始輸出，沒辦法改狀態碼；檔尾沒有簽章行，還原時會被擋下。原因寫在檔尾，後台頁面讀出來顯示。
+            fwrite($handle, self::incompleteTail($e));
         } finally {
             fclose($handle);
         }
         exit;
+    }
+
+    /** 下載停在一半時的檔尾：沒有完成的標記，加上一行原因（我方的句子；其他例外只寫類別與位置）。 */
+    public static function incompleteTail(\Throwable $e): string
+    {
+        $why = $e::class === \RuntimeException::class
+            ? $e->getMessage()
+            : (new SqlBackupManager())->dumpBroke($e);
+
+        return "\n-- BACKUP INCOMPLETE\n-- ys-cwci-reason: " . trim((string)preg_replace('/[\r\n\t ]+/', ' ', $why)) . "\n";
+    }
+
+    /** 最近幾次下載備份與還原的錯誤；和下載、還原同一道權限。 */
+    public function errorLog($request)
+    {
+        if (!Permission::canManageDatabase()) {
+            return Permission::databaseForbidden();
+        }
+
+        return ['rows' => YSCwciErrorLog::recent()];
+    }
+
+    /**
+     * 超過主機上傳上限的檔案，PHP 收不到內容（超過 post_max_size 時連檔案這一欄都沒有），看起來像沒有選檔案。
+     *
+     * @return string 說明；不是太大就回空字串
+     */
+    private static function overUploadLimit(mixed $file): string
+    {
+        $limit = (int)wp_max_upload_size();
+        $error = is_array($file) ? (int)($file['error'] ?? UPLOAD_ERR_OK) : UPLOAD_ERR_OK;
+        $dropped = $file === null && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $limit;
+        if (!$dropped && $error !== UPLOAD_ERR_INI_SIZE && $error !== UPLOAD_ERR_FORM_SIZE) {
+            return '';
+        }
+
+        return sprintf(
+            /* translators: %d: upload limit in MB */
+            __('備份檔太大，這個主機一次最多上傳 %d MB，資料沒有變動。請改用主機的資料庫工具還原，或請主機商調高上傳上限。', 'ys-cart-woocommerce-import'),
+            max(1, intdiv($limit, 1048576))
+        );
     }
 
     public function restore($request)
@@ -87,7 +130,7 @@ final class BackupController
         if (!is_array($file) || empty($file['tmp_name'])) {
             return new \WP_Error(
                 'ys_cwci_backup_missing',
-                __('請選擇要還原的 SQL 備份檔。', 'ys-cart-woocommerce-import'),
+                self::overUploadLimit($file) ?: __('請選擇要還原的 SQL 備份檔。', 'ys-cart-woocommerce-import'),
                 ['status' => 400]
             );
         }
@@ -102,14 +145,16 @@ final class BackupController
             // SqlBackupManager 丟出的訊息都是白話、不含資料庫原文。
             return new \WP_Error('ys_cwci_backup_restore_failed', $e->getMessage(), ['status' => 400]);
         } catch (\Throwable $e) {
+            $facts = YSCwciErrorFacts::fromThrowable($e);
+            $kept = false;
             try {
-                (new ErrorRepository())->record(0, 'backup_restore', '', SqlBackupManager::LOG_UNEXPECTED . YSCwciErrorFacts::describe(YSCwciErrorFacts::fromThrowable($e)));
+                $kept = (new ErrorRepository())->record(0, 'backup_restore', '', SqlBackupManager::LOG_UNEXPECTED . YSCwciErrorFacts::describe($facts));
             } catch (\Throwable $ignored) {
                 // 錯誤表寫不進去不影響回應。
             }
             return new \WP_Error(
                 'ys_cwci_backup_restore_failed',
-                __('還原失敗，詳細原因已記在外掛的錯誤紀錄。', 'ys-cart-woocommerce-import'),
+                __('還原失敗。', 'ys-cart-woocommerce-import') . YSCwciErrorFacts::plain($facts) . ($kept ? SqlBackupManager::recordedNote() : ''),
                 ['status' => 400]
             );
         }

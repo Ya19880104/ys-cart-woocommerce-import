@@ -189,6 +189,11 @@ namespace {
     $db = fresh(); Coordinator::$receipt = ['status'=>'unknown','committed'=>null,'reason'=>'finite_unknown']; PackageReader::$rows = 2;
     $result = (new JobRunner())->runNext(41);
     check(($result['status'] ?? null) === 'reconciliation_required' && ($result['done'] ?? null) === false, 'runner returns stopped reconciliation result for unknown');
+    check(($result['message'] ?? null) === '匯入已暫停：新站沒有回報最後一筆寫進去沒有。請到新站看最後匯入的那一筆，等一分鐘再按「執行下一批」接著匯入。',
+        'the stop says what the site did not answer and what to do next: ' . (string)($result['message'] ?? ''));
+    $again = (new JobRunner())->runNext(41);
+    check(($again['status'] ?? null) === 'locked' && str_contains((string)($again['message'] ?? ''), '這次沒有跑') && str_contains((string)($again['message'] ?? ''), '等一分鐘'),
+        'asked again at once: it says that nothing ran and when to try again');
     check(isset($GLOBALS['locks']['ys_cwci_job_lock_41']) && $GLOBALS['deleted_locks'] === [] && Scheduler::$enqueued === [], 'runner retains existing lock without scheduling on unknown');
     check(array_filter($db->trace, static fn(array $r): bool => isset($r['update']) || isset($r['insert'])) === [], 'runner avoids automatic failed/error/cursor writes on uncertain connection');
 

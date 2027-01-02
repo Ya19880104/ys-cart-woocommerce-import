@@ -14,6 +14,7 @@ use YangSheep\YsCartWooImport\Packages\PackageReader;
 use YangSheep\YsCartWooImport\YsCart\YSCwciDeliveryTime;
 use YangSheep\YsCartWooImport\YsCart\YSCwciInvoiceImport;
 use YangSheep\YsCartWooImport\YsCart\YSCwciLineOptions;
+use YangSheep\YsCartWooImport\YsCart\YSCwciMigrationFields;
 use YangSheep\YsCartWooImport\YsCart\YSCwciPlainName;
 
 /**
@@ -26,7 +27,10 @@ use YangSheep\YsCartWooImport\YsCart\YSCwciPlainName;
  * 整個匯入做完時另寫欄位摘要（entity = field_summary）：運送方式對照、門市、收件人、品項選項、收件資料綁定、續約運費各幾筆。
  * 來源是 on-hold 的，created／adopted／would_create／would_adopt 後面加 :source_on_hold，給店家判斷要不要放行。
  * 搬站時照規則處理、要店家知道的，依序再接（說明在該筆報告的 notes）：:initial_order_unpaid_renewal_paid（首期單沒付款紀錄、
- * 有已付款的續約單，照常匯入）、:zero_fee_skipped（略過 0 元費用行）、:next_payment_rolled（下次扣款日落後超過一期，已推到下一個週期日）。
+ * 有已付款的續約單，照常匯入）、:zero_fee_skipped（略過 0 元費用行）、:next_payment_rolled（下次扣款日落後超過一期，已推到下一個週期日）、
+ * :first_period_moved（首期已付、下次扣款日離開始日不到 1 天，已改成開始日＋1 天）。
+ * 首期還沒滿一期就要扣款的（YSCwciFirstPeriod）：進閘門後在首期單記下首期的長度，沒寫進去接 :first_period_not_recorded（算錯誤，放行時再寫）。
+ * 欄位摘要寫三類各幾筆（差不到 1 分鐘、不到 1 天、1 天以上），另有三張清單列出是哪幾筆與時間；只檢查時也寫。
  * 固定續約運費（核心 3.0.6 的 YSSubscriptionRenewalShipping）：收件資料綁定之後把 Woo 原運費寫成這筆的固定續約運費，
  * 報告接 :renewal_shipping_fixed(<金額>)，沒寫成接 :renewal_shipping_not_fixed(<代碼>)（算錯誤，訂閱留在閘門；用「忽略已匯入」再匯一次會再寫）。
  * 核心沒有這個類別時照舊匯入、不接後綴，摘要記 renewal_shipping_fixed＝core_missing，notes 寫「續約運費未鎖定」。
@@ -92,7 +96,19 @@ final class YSCwciSubscriptionImporter
     /** 要出貨卻沒綁好：這一列算錯誤。 */
     private const BIND_ATTENTION = ['failed', 'skipped'];
     /** 報告行依序接在結果後面的警告（店家要知道、但照規則匯入的）。 */
-    private const FLAGGED = ['source_on_hold', 'initial_order_unpaid_renewal_paid', 'zero_fee_skipped', 'next_payment_rolled'];
+    private const FLAGGED = ['source_on_hold', 'initial_order_unpaid_renewal_paid', 'zero_fee_skipped', 'next_payment_rolled', 'first_period_moved'];
+    /** 閘門暫時收不下、還在原位的那一筆怎麼再試。 */
+    private const AGAIN = '用「忽略已匯入」把同一份套件再匯一次';
+    /** 首期單這次沒寫進首期長度時那一列的下一步。 */
+    private const FIRST_PERIOD_STEP = '首期還沒滿一期就要扣款，但首期訂單這次沒能記下首期的長度：這筆留在匯入閘門、不扣款。放行時會自動再寫一次，寫不進去就不會放行。';
+    /** 離開始日不到 1 天、下次扣款時間這次沒有改成的（從哪一天、改成哪一天）。 */
+    private const DATE_NOT_MOVED_STEP = '首期還沒滿一期就要扣款，下次扣款時間要從 %s 改成 %s，這次沒有寫進新站：這筆留在匯入閘門、不扣款，也不能放行。' . self::AGAIN
+        . '，會再改一次；還是沒有改好，請到 YS CART 後台的訂閱詳情頁核對下次扣款時間，並把這一列交給技術人員。';
+    /** 已不在匯入閘門的那一筆（已放行，或已在新站改過狀態）：這次什麼都沒有改。 */
+    private const RELEASED_KEPT = '這筆已不在匯入閘門（已放行，或已在新站改過狀態），這次沒有改它的收件資料、續約運費與下次扣款日。';
+    /** 接在後面：要改日期時剛好先放行、兩邊的下次扣款日不同的（舊站的、新站的、新站的）。 */
+    private const RELEASED_DATES_STEP = '舊站的下次扣款日是 %s，新站的是 %s，兩邊不一樣。請到 YS CART 後台的訂閱詳情頁核對下次扣款日：'
+        . '舊站已經扣過 %s 那一期的，就用「修改下次扣款時間」把新站的日期改成下一期，免得重複扣款。';
     /** 舊核心沒有固定續約運費時報告寫的一句。 */
     private const FIXED_MISSING_NOTE = '續約運費未鎖定：這個 YS CART 核心版本沒有固定續約運費，續約照新站收件資料的運費扣款；更新核心後用「忽略已匯入」再匯一次訂閱套件就會鎖定成 Woo 原運費（只對還沒放行的訂閱有效，已放行的請到 YS CART 後台的訂閱詳情頁改）。';
     /** 舊站這些狀態表示不會再扣款：還在閘門的那筆在新站取消（移到訂閱垃圾桶）。 */
@@ -155,6 +171,9 @@ final class YSCwciSubscriptionImporter
         $errors = 0;
         $rejected = null;
         $dryRun = ($options['dry_run'] ?? false) === true;
+        if (!$dryRun && !YSCwciImportGate::tableReady()) {
+            throw new \RuntimeException(YSCwciImportGate::TABLE_NOT_READY);
+        }
         $this->fields = new YSCwciFieldReport();
 
         $manifest = $this->manifest($filePath);
@@ -204,7 +223,8 @@ final class YSCwciSubscriptionImporter
         $newOffset = $offset + $processed;
         $totalSuccess = (int)($cursor['success'] ?? 0) + $success;
         $totalErrors = (int)($cursor['errors'] ?? 0) + $errors;
-        $fields = $this->fields->mergedWith($cursor);
+        // 首期還沒滿一期的三類：沒有也寫一列（0 筆），店家放行前才知道查過了。
+        $fields = $this->fields->mergedWith($cursor) + ($done ? [YSCwciMigrationFields::FIRST_PERIOD => []] : []);
         $lists = $this->fields->listsWith($cursor);
         (new JobRepository())->updateProgressAndCursor($jobId, [
             'processed_count' => $newOffset,
@@ -238,6 +258,11 @@ final class YSCwciSubscriptionImporter
     {
         $who = sprintf('Woo 訂閱 %s（YS CART 訂閱 #%d）', (string)($outcome['source_id'] ?? ''), (int)$outcome['ys_id']);
         $trash = (string)($outcome['trash'] ?? 'not_attempted');
+        if ($trash === 'kept_in_gate') {
+            // 已經放進閘門了，只差匯入編號沒有記下來：不說「沒能放進」。
+            return sprintf('%s匯入到一半就停下，這一批也停在這裡。這次剛建立的這筆留在匯入閘門裡，不會扣款；匯好之前先不要按「放行」。'
+                . '請看匯入報告裡寫「這筆留在匯入閘門裡」的那一列（原因與下一步寫在那裡），再執行下一批，會從下一列繼續。', $who);
+        }
         $state = match ($trash) {
             'trashed' => '這次剛建立的這筆已移到訂閱垃圾桶。',
             'not_trashed' => '這次剛建立的這筆沒能移到垃圾桶，顧客可能還能自己恢復，請立刻到 YS CART 後台處理這筆訂閱。',
@@ -245,8 +270,9 @@ final class YSCwciSubscriptionImporter
             default => '這筆不是這次建立的，沒有移到垃圾桶。',
         };
 
-        return sprintf('%s沒能進匯入閘門（%s），這一批已停下。%s請看匯入報告裡 hold_rejected 那一列人工核對，再執行下一批從下一列繼續。',
-            $who, $outcome['result'], $state);
+        // 為什麼沒收，報告那一列寫了（YSCwciReportRecurring），這裡不放代碼。
+        return sprintf('%s沒能放進匯入閘門，這一批已停下。%s請看匯入報告裡寫「沒能放進匯入閘門」的那一列（原因寫在那裡），人工核對後再執行下一批，會從下一列繼續。',
+            $who, $state);
     }
 
     /**
@@ -298,7 +324,8 @@ final class YSCwciSubscriptionImporter
             $siteTz = function_exists('wp_timezone') ? wp_timezone() : new \DateTimeZone('UTC');
             $importTime = current_time('mysql');
             $gatewayMap = is_array($options['gateway_map'] ?? null) ? $options['gateway_map'] : [];
-            $mapped = YSCwciSubscriptionMapper::map($record, $refs, $importTime, $siteTz, $gatewayMap, $shippingMap, $this->methodTypes($shippingMap));
+            $mapped = YSCwciSubscriptionMapper::map($record, $refs, $importTime, $siteTz, $gatewayMap, $shippingMap, $this->methodTypes($shippingMap),
+                YSCwciImportGate::renewalTiming());
             $lineOptions = $this->lineOptions($record, $refs);
             $summary = $mapped['summary'] + ['card_last4' => $refs['card_last4'], 'line_options' => $lineOptions];
             $this->fields?->add('shipping_method', (string)$mapped['fulfillment']['shipping_method']);
@@ -307,6 +334,10 @@ final class YSCwciSubscriptionImporter
             $this->fields?->add('line_options', $lineOptions);
 
             if ($mapped['decision'] !== 'import') {
+                if ($mapped['first_period'] !== null) {
+                    // 這次不能匯入的另外數，不混進三類；預檢時訂單或信用卡還沒匯，才不會看到 0 筆就以為沒有。
+                    $this->fields?->add(YSCwciMigrationFields::FIRST_PERIOD, 'blocked');
+                }
                 return $this->report($jobId, $sourceId, 'blocked:' . implode(',', $mapped['reasons']), 0, $summary);
             }
 
@@ -483,9 +514,21 @@ final class YSCwciSubscriptionImporter
         $delivery = $this->deliveryTime($ysId, $record, null, false, $result === 'created');
         // 0.9.1 訂閱自己的顧客備註：建好、進了閘門才寫（不在 create() 帶）。
         $note = $this->customerNote($sourceId, $ysId, $record, null, true);
+        // 首期還沒滿一期就要扣款的：首期單記下首期的長度；日期（認領來的可能還是舊站的，在這裡改）與長度一起記進對應表。
+        $planned = $mapped['first_period'] ?? null;
+        $row = YSCwciImportGate::coreRow($ysId);
+        $first = YSCwciFirstPeriod::prepare($ysId, $row, [
+            'next_payment_date' => $planned !== null && ($row->next_payment_date ?? null) === $planned['from'] ? $planned['from'] : (string)($mapped['data']['next_payment_date'] ?? ''),
+            'source_next_payment_date' => (string)($mapped['summary']['source_next_payment_date'] ?? ''),
+        ]);
+        $this->countFirst($sourceId, $planned);
         $written = $this->remember($maps, $jobId, $fingerprint, $sourceId, $ysId, $mapped, $record, $refs, $ref, $gate, $bind, $fixed,
-            array_filter([YSCwciDeliveryTime::EXTRA_KEY => $delivery, YSCwciSubscriptionNote::EXTRA_KEY => $note], static fn (?string $value): bool => $value !== null));
+            array_filter([YSCwciDeliveryTime::EXTRA_KEY => $delivery, YSCwciSubscriptionNote::EXTRA_KEY => $note], static fn (?string $value): bool => $value !== null) + $first['extra']);
         $summary += ['import_gate' => YSCwciImportGate::HELD, 'import_gate_code' => $gate['code']];
+        $unrecorded = self::firstPeriodStep($first);
+        if ($unrecorded !== '') {
+            $summary['next_step'] = $unrecorded;
+        }
         if (!$written) {
             $summary['next_step'] = sprintf(
                 '新站這筆訂閱（YS CART 訂閱 #%d）已在匯入閘門，不會扣款；但匯入對應表沒寫進去，外掛的 subscription-release 認不得這筆，再匯一次時閘門也會因匯入參照不同擋下。'
@@ -497,7 +540,105 @@ final class YSCwciSubscriptionImporter
             return $this->reportBound($jobId, $sourceId, 'blocked:map_write_failed', $ysId, $summary, $bind, fixed: $fixed);
         }
 
-        return $this->reportBound($jobId, $sourceId, $this->flagged($result, $mapped), $ysId, $summary, $bind, core: $core, fixed: $fixed);
+        $reported = $this->reportBound($jobId, $sourceId, $this->flagged($result, $mapped) . ($unrecorded !== '' ? ':first_period_not_recorded' : ''), $ysId, $summary, $bind,
+            core: $core, fixed: $fixed);
+
+        return ($unrecorded !== '' ? ['attention' => true] : []) + $reported;
+    }
+
+    /**
+     * YSCwciFirstPeriod::prepare() 之後還不能放行時，那一列要寫的下一步；可以放行回空字串。
+     *
+     * @param array<string, mixed> $done
+     */
+    private static function firstPeriodStep(array $done): string
+    {
+        $blocker = YSCwciFirstPeriod::blocker($done['row'], $done);
+
+        return match (true) {
+            $blocker === null => '',
+            $done['state'] === YSCwciFirstPeriod::FAILED => self::FIRST_PERIOD_STEP,
+            $done['state'] === YSCwciFirstPeriod::MOVE => sprintf(self::DATE_NOT_MOVED_STEP, (string)$done['row']->next_payment_date, $done['plan']['next_payment_date']),
+            default => $blocker['message'],
+        };
+    }
+
+    /**
+     * 首期還沒滿一期就要扣款的（YSCwciSubscriptionMapper::nextPaymentPlan() 的 first）：欄位摘要計一筆，清單記舊站訂閱編號與時間。
+     *
+     * @param array{kind: string, start: string, from: string, next_payment_date: string}|null $first
+     */
+    private function countFirst(string $sourceId, ?array $first): void
+    {
+        if ($first === null) {
+            return;
+        }
+        $this->fields?->add(YSCwciMigrationFields::FIRST_PERIOD, $first['kind']);
+        $this->fields?->listId('first_period_' . $first['kind'], '#' . $sourceId . ($first['from'] === $first['next_payment_date']
+            ? sprintf('（開始 %s，下次扣款 %s）', $first['start'], $first['next_payment_date'])
+            : sprintf('（舊站 %s，新站 %s，%s）', $first['from'], $first['next_payment_date'], YSCwciSubscriptionMapper::laterBy($first['from'], $first['next_payment_date']))));
+    }
+
+    /**
+     * 已匯入過、還在閘門的列（已跟上舊站這次的日期）：首期還沒滿一期就要扣款的，計數並列進清單；正式匯入時把首期單與日期補好
+     * （先前的版本匯入的、舊站又改了日期的），有變就存對應表。只檢查時只計數。回 null＝照常往下；回陣列＝對應表沒存進去，
+     * 或日期沒改成而且這一筆剛好已經放行（releasedMeanwhile()），這一列已報告。
+     *
+     * @param array<string, mixed> $extra 換成存進對應表之後的內容
+     * @param array<string, mixed> $record
+     * @param array<string, mixed> $summary
+     * @return array{result: string, ys_id: int, attention?: bool}|null
+     */
+    private function firstPeriodHeld(MapRepository $maps, int $jobId, string $fingerprint, string $sourceId, object $existing, array &$extra, array $record,
+        array $summary): ?array
+    {
+        $ysId = (int)$existing->target_id;
+        $row = YSCwciImportGate::coreRow($ysId);
+        if (!is_object($row) || !is_string($row->start_date ?? null)) {
+            return null;
+        }
+        $siteTz = function_exists('wp_timezone') ? wp_timezone() : new \DateTimeZone('UTC');
+        $schedule = is_array($record['schedule'] ?? null) ? $record['schedule'] : [];
+        $fresh = YSCwciSubscriptionMapper::toSiteTime((string)($schedule['next_payment'] ?? ''), $siteTz);
+        $plan = $fresh === null ? null : YSCwciSubscriptionMapper::nextPaymentPlan(($record['parent_paid'] ?? false) === true ? $row->start_date : null, $fresh,
+            current_time('mysql'), (string)($row->billing_period ?? ''), (int)($row->billing_interval ?? 0));
+        if ($this->preview) {
+            $first = $plan['first'] ?? null;
+            $this->countFirst($sourceId, $first);
+            if ($first !== null && $row->next_payment_date !== $first['next_payment_date']) {
+                $this->syncSummary += ['first_period_note' => YSCwciSubscriptionMapper::firstPeriodNote($first, YSCwciImportGate::renewalTiming(), current_time('mysql'))];
+            }
+            return null;
+        }
+        $done = YSCwciFirstPeriod::prepare($ysId, $row, $extra);
+        $released = $done['state'] === YSCwciFirstPeriod::MOVE ? $this->releasedMeanwhile($jobId, $sourceId, $ysId, $summary) : null;
+        if ($released !== null) {
+            return $released;
+        }
+        $shown = YSCwciFirstPeriod::shown($done['row'], $done['extra']);
+        $this->countFirst($sourceId, $shown);
+        if ($done['moved']) {
+            $this->syncTag .= ':first_period_moved';
+        }
+        if ($shown !== null && $done['extra'] !== $extra) {
+            $this->syncSummary += ['first_period_note' => YSCwciSubscriptionMapper::firstPeriodNote($shown, YSCwciImportGate::renewalTiming(), current_time('mysql'))];
+        }
+        $step = self::firstPeriodStep($done);
+        if ($step !== '') {
+            $this->syncTag .= ':first_period_not_recorded';
+            $this->syncSummary = ['first_period_note' => $step] + $this->syncSummary;
+        }
+        if ($done['extra'] === $extra) {
+            return null;
+        }
+        if (!$this->saveMap($maps, (int)($existing->job_id ?? $jobId), $fingerprint, $sourceId, $ysId, $done['extra'])) {
+            return $this->report($jobId, $sourceId, 'existing:map_not_updated', $ysId, $summary + [
+                'next_step' => '這次改好的下次扣款日（或首期長度的紀錄）沒寫進匯入對應表；用「忽略已匯入」再匯一次會再寫，寫好之前不能放行。',
+            ]) + ['attention' => true];
+        }
+        $extra = $done['extra'];
+
+        return null;
     }
 
     /**
@@ -593,6 +734,7 @@ final class YSCwciSubscriptionImporter
         $fixed = YSCwciImportGate::canFixShipping()
             ? ['status' => 'would_fix', 'code' => 'would_fix', 'fixed_total' => YSCwciSubscriptionMapper::wooShippingTotal($record), 'charged' => '', 'message' => '']
             : $this->fixShipping($ysId, '', $record, null);
+        $this->countFirst($sourceId, $mapped['first_period'] ?? null);
 
         return $this->reportBound($jobId, $sourceId, $this->flagged($result, $mapped), $ysId, $summary, $bind, core: $core, fixed: $fixed);
     }
@@ -1009,6 +1151,8 @@ final class YSCwciSubscriptionImporter
 
     /**
      * 閘門拒絕：報告寫 hold_rejected＋核心的代碼、說明、事實，算錯誤；這次剛建立的那筆移到核心的訂閱垃圾桶。
+     * 已經收進閘門、只差匯入參照沒記下來的（讀回確認還在閘門）留在閘門（kept_in_gate）：顧客不能自己恢復、不會扣款，再匯一次會認領它補記；
+     * 移到垃圾桶的話它佔著首期單的位置、狀態是已取消（還原、永久刪除都一樣），再匯也收不進來。
      * 不是這次建立的（認領來的、對應表已有的）不移，被拒後重讀一次：已在垃圾桶就照實寫 already_in_trash。
      * 回傳帶垃圾桶結果，importBatch 據此停批並告訴管理者。
      *
@@ -1018,8 +1162,10 @@ final class YSCwciSubscriptionImporter
      */
     private function rejected(int $jobId, string $sourceId, int $ysId, array $gate, bool $createdNow, array $summary): array
     {
-        $trash = $createdNow ? YSCwciImportGate::discard($ysId) : null;
+        $kept = $createdNow && $gate['code'] === 'import_gate_ref_unrecorded' && YSCwciImportGate::stillHeld(YSCwciImportGate::coreRow($ysId));
+        $trash = $createdNow && !$kept ? YSCwciImportGate::discard($ysId) : null;
         $trashState = match (true) {
+            $kept => 'kept_in_gate',
             $trash !== null => $trash['trashed'] ? 'trashed' : 'not_trashed',
             $this->inTrash($ysId) => 'already_in_trash',
             default => 'not_attempted',
@@ -1027,7 +1173,10 @@ final class YSCwciSubscriptionImporter
         $nextStep = match ($trashState) {
             'not_trashed' => '這筆沒能移到垃圾桶，顧客可能還能自己恢復，請立刻到 YS CART 後台處理，再人工核對後繼續下一批。',
             'already_in_trash' => '這筆已在 YS CART 的訂閱垃圾桶裡，這次沒有動它。這一批已停下，請人工核對這一列後再繼續下一批。',
-            default => '這一批已停下，請人工核對這一列後再繼續下一批。',
+            'kept_in_gate' => '這筆留在匯入閘門裡，顧客不能自己恢復，也不會扣款。這一批已停下：請按「執行下一批」匯完其他的，再' . self::AGAIN . '，會接著用這一筆、不會另外建；匯好之前先不要按「放行」。',
+            'trashed' => '這一批已停下，請人工核對這一列後再繼續下一批。這筆在新站已經取消，再匯一次也不會重新建立（從垃圾桶還原、永久刪除都一樣）；要把這筆補進來，請把這一列交給技術人員。',
+            default => '這一批已停下，請人工核對這一列後再繼續下一批。'
+                . (in_array($gate['code'], ['import_gate_ref_unrecorded', 'import_gate_unavailable'], true) ? '要再試這一筆，' . self::AGAIN . '。' : ''),
         };
         $summary += [
             'import_gate' => 'rejected',
@@ -1120,7 +1269,8 @@ final class YSCwciSubscriptionImporter
             if ($state !== YSCwciImportGate::GATE_HELD) {
                 return $this->notHeld($jobId, $sourceId, $ysId, $state, $summary);
             }
-            $synced = $this->syncHeld($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $record, $summary, $options);
+            $synced = $this->syncHeld($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $record, $summary, $options)
+                ?? $this->firstPeriodHeld($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $record, $summary);
             if ($synced !== null) {
                 return $synced;
             }
@@ -1150,6 +1300,10 @@ final class YSCwciSubscriptionImporter
             }
             $summary += ['import_gate' => YSCwciImportGate::HELD, 'import_gate_code' => $gate['code']];
             $update = ['import_gate' => YSCwciImportGate::HELD, 'import_gate_code' => $gate['code'], 'import_ref' => $ref];
+            $first = $this->firstPeriodHeld($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $record, $summary);
+            if ($first !== null) {
+                return $first;
+            }
         }
         $bind = $this->bindFulfillment($ysId, $ref, $record, $shippingMap, null, false);
         $fixed = $this->rerunFix($ysId, $ref, $record, $extra);
@@ -1182,7 +1336,7 @@ final class YSCwciSubscriptionImporter
     {
         [$result, $step, $attention] = match ($state) {
             YSCwciImportGate::GATE_RELEASED => ['existing:released_kept',
-                '這筆已不在匯入閘門（已放行，或已在新站改過狀態），這次沒有改它的收件資料、續約運費與下次扣款日。要改請到 YS CART 後台的訂閱詳情頁。', false],
+                self::RELEASED_KEPT . '要改請到 YS CART 後台的訂閱詳情頁。', false],
             YSCwciImportGate::GATE_TRASH => ['existing:in_trash', '這筆在 YS CART 的訂閱垃圾桶裡，這次沒有動它。', false],
             YSCwciImportGate::GATE_MISSING => ['existing:core_missing',
                 sprintf('找不到 YS CART 訂閱 #%d（可能已永久刪除），這次沒有動它；請核對匯入對應表。', $ysId), true],
@@ -1190,6 +1344,32 @@ final class YSCwciSubscriptionImporter
         };
 
         return $this->report($jobId, $sourceId, $result, $ysId, $summary + ['next_step' => $step]) + ($attention ? ['attention' => true] : []);
+    }
+
+    /**
+     * 下次扣款日這次沒有改成時再讀一次：剛好已經放行的，照「已放行」報告，也不在對應表記「不能放行」；不是就回 null，照原本的報告。
+     * 讀不到、在垃圾桶的不算已放行。保留中的旗標是給放行前看的，拿掉；這次已經重建的照樣寫。
+     * $sourceNext：舊站這次匯出的下次扣款日（舊站改過日期時才給）。和新站這一列不同的，報告寫出兩個日期、算要注意：新站照自己的日期扣款，
+     * 舊站已經扣過那一期的，要店家改日期。兩個日期一樣的不算。
+     *
+     * @param array<string, mixed> $summary
+     * @return array{result: string, ys_id: int, attention?: bool}|null
+     */
+    private function releasedMeanwhile(int $jobId, string $sourceId, int $ysId, array $summary, string $sourceNext = ''): ?array
+    {
+        $row = YSCwciImportGate::coreRow($ysId);
+        if (!is_object($row) || isset($row->soft_deleted_at) || YSCwciImportGate::stillHeld($row)) {
+            return null;
+        }
+        $this->syncTag = str_replace(':source_on_hold', '', $this->syncTag);
+        $next = is_string($row->next_payment_date ?? null) ? $row->next_payment_date : '';
+        if ($sourceNext !== '' && $next !== '' && $next !== $sourceNext) {
+            return $this->report($jobId, $sourceId, 'existing:released_kept', $ysId, $summary + [
+                'next_step' => self::RELEASED_KEPT . sprintf(self::RELEASED_DATES_STEP, $sourceNext, $next, $next),
+            ]) + ['attention' => true];
+        }
+
+        return $this->notHeld($jobId, $sourceId, $ysId, YSCwciImportGate::GATE_RELEASED, $summary);
     }
 
     /**
@@ -1275,7 +1455,10 @@ final class YSCwciSubscriptionImporter
             $update['source_status'] = $status;
             $moved = $this->followSourceDate($ysId, $extra, $fresh, $mapNext);
             if (isset($moved['blocked'])) {
-                return $this->syncBlocked($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $status, $moved['blocked'], $moved['message'], $summary,
+                // 寫進去之後才不在閘門的（read_back_mismatch）日期已經動了，不能說這次沒有改。
+                $released = ($moved['code'] ?? '') === 'read_back_mismatch' ? null : $this->releasedMeanwhile($jobId, $sourceId, $ysId, $summary, $fresh);
+
+                return $released ?? $this->syncBlocked($maps, $jobId, $fingerprint, $sourceId, $existing, $extra, $status, $moved['blocked'], $moved['message'], $summary,
                     $moved['asked'] ?? '');
             }
             $renewals = $this->renewalsWithOrders($maps, $fingerprint, YSCwciSubscriptionMapper::renewalSequence(
@@ -1288,6 +1471,10 @@ final class YSCwciSubscriptionImporter
             $this->syncSummary = $rebuildSummary + ['previous_next_payment_date' => $mapNext, 'next_payment_date' => $moved['next'], 'source_next_payment_date' => $fresh,
                 'paid_renewal_count' => $paid, 'source_status' => $status] + ($onHold ? ['unpaid_renewal_count' => $unpaid] : []) + [
                 'sync_note' => self::syncNote($recorded === '' ? $mapNext : $recorded, $fresh, $moved)];
+            // 新站的日期不是舊站的、也不是往後推的：離開始日不到 1 天，改成開始日＋1 天，報告標出來（說明見 firstPeriodHeld()）。
+            if ($moved['next'] !== $fresh && in_array($moved['rule'], ['on_schedule', 'overdue_one_period'], true)) {
+                $this->syncTag .= ':first_period_moved';
+            }
         } elseif (is_array($extra['source_sync'] ?? null) && ($extra['source_sync']['state'] ?? '') === 'blocked') {
             // 之前跟不上、這次和舊站一致了（例如店家在新站改好日期）：解除。
             $update['source_sync'] = ['state' => 'done', 'code' => 'in_step', 'at' => current_time('mysql')];
@@ -1340,10 +1527,10 @@ final class YSCwciSubscriptionImporter
      * 落後超過一期：不改、擋下，請店家在新站改成下一個週期日；店家改好之後（核心這一列就是那一天）照收。
      * 核心這一列和對應表記的不同（在新站改過）、週期不明、改不成：擋下。
      * 回 rule 與要記進對應表的下次扣款日 next，或 blocked＋message（說明請店家改成下一個週期日時另帶 asked＝那一天，記進對應表的 source_sync；
-     * 下一輪新站這一列就是那一天時，算店家的決定）。
+     * 下一輪新站這一列就是那一天時，算店家的決定）；送出去沒改成的另帶 code（moveNextPayment() 的）。
      *
      * @param array<string, mixed> $extra
-     * @return array{rule: string, next: string}|array{blocked: string, message: string, asked?: string}
+     * @return array{rule: string, next: string}|array{blocked: string, message: string, asked?: string, code?: string}
      */
     private function followSourceDate(int $ysId, array $extra, string $fresh, string $mapNext): array
     {
@@ -1363,17 +1550,22 @@ final class YSCwciSubscriptionImporter
                 $fresh, $plan['next_payment_date']
             )];
         }
+        // 首期已付、離開始日不到 1 天的：新站改成開始日＋1 天（YSCwciFirstPeriod），下面都照這個日期。
+        $target = YSCwciFirstPeriod::target($row, $fresh);
+        if ($target !== $fresh && $plan['rule'] !== 'unknown') {
+            $plan = YSCwciSubscriptionMapper::nextPaymentRule($target, $now, $period, $interval);
+        }
         if ($plan['rule'] === 'unknown') {
             return ['blocked' => 'source_next_payment_unknown', 'message' => sprintf(
                 '舊站這筆的下次扣款日 %s 已過，但讀不到這筆的週期，算不出落後幾期：這次沒有改日期，也不能放行。請到 YS CART 後台的訂閱詳情頁核對並修改下次扣款時間。',
                 $fresh
             )];
         }
-        if ($coreNext === $fresh) {
-            return ['rule' => $plan['rule'], 'next' => $fresh];
+        if ($coreNext === $target) {
+            return ['rule' => $plan['rule'], 'next' => $target];
         }
-        $how = sprintf('請到 YS CART 後台的訂閱詳情頁「修改下次扣款時間」改成 %s，再用「忽略已匯入」匯一次。', $fresh);
-        $cycle = $plan['rule'] === 'overdue_one_period' ? YSCwciSubscriptionMapper::advancePeriod($fresh, $period, $interval) : null;
+        $how = sprintf('請到 YS CART 後台的訂閱詳情頁「修改下次扣款時間」改成 %s，再用「忽略已匯入」匯一次。', $target);
+        $cycle = $plan['rule'] === 'overdue_one_period' ? YSCwciSubscriptionMapper::advancePeriod($target, $period, $interval) : null;
         // 上次擋下時請店家改成的那一天（只有 syncBlocked() 記；解除時 source_sync 整份換掉，這個鍵跟著消失）。
         $sync = is_array($extra['source_sync'] ?? null) ? $extra['source_sync'] : [];
         $asked = is_string($sync['asked_next_payment'] ?? null) ? $sync['asked_next_payment'] : '';
@@ -1389,25 +1581,27 @@ final class YSCwciSubscriptionImporter
         }
         // 說明請店家改成下一個週期日時記下那一天：店家照做後再匯，新站這一列就是那一天，照店家的決定收（上面那條）。
         $ask = $cycle !== null ? ['asked' => $cycle] : [];
-        if ($coreNext !== $mapNext) {
+        // 新站已經是舊站的日期、只差還沒改成開始日＋1 天的，照改。
+        $from = $target !== $fresh && $coreNext === $fresh ? $fresh : $mapNext;
+        if ($coreNext !== $from) {
             return ['blocked' => 'source_next_payment_not_synced', 'message' => sprintf(
                 '舊站這筆的下次扣款日已改成 %s，新站這筆是 %s，和匯入時記下的 %s 不同（在新站改過）：這次沒有改，也不能放行。%s',
                 $fresh, $coreNext === '' ? '讀不到' : $coreNext, $mapNext, $how
             )] + $ask;
         }
         // 只檢查：不改，照會改成功報（核心那一列和對應表記的相同，正式匯入時才會真的送）。
-        $moved = $this->preview ? ['moved' => true, 'code' => 'preview'] : YSCwciImportGate::moveNextPayment($ysId, $mapNext, $fresh);
+        $moved = $this->preview ? ['moved' => true, 'code' => 'preview'] : YSCwciImportGate::moveNextPayment($ysId, $from, $target);
         if (!$moved['moved']) {
             // 新站這一列已經是下一個週期日（例如第一次匯入往後推的）：請店家「改成」同一天等於什麼都不用做，單純再匯一次就會被當成
             // 店家的決定、舊站那一期新站不收。核心沒收多半是暫時的，所以這時不記 asked，說明改成再匯一次會再試。
             $retry = $cycle !== null && $coreNext === $cycle;
-            return ['blocked' => 'source_next_payment_not_synced', 'message' => sprintf(
-                '舊站這筆的下次扣款日已改成 %s，新站這筆還是 %s，這次沒能改（%s），也不能放行。%s', $fresh, $mapNext, $moved['code'],
-                $retry ? '再用「忽略已匯入」匯一次會再試一次；還是改不成，請把這一列交給技術人員。' : $how
+            return ['blocked' => 'source_next_payment_not_synced', 'code' => $moved['code'], 'message' => sprintf(
+                '舊站這筆的下次扣款日已改成 %s，新站這筆還是 %s，這次沒能改（%s），也不能放行。再用「忽略已匯入」匯一次會再試一次；還是改不成，%s', $fresh, $mapNext, $moved['code'],
+                $retry ? '請把這一列交給技術人員。' : $how
             )] + ($retry ? [] : $ask);
         }
 
-        return ['rule' => $plan['rule'], 'next' => $fresh];
+        return ['rule' => $plan['rule'], 'next' => $target];
     }
 
     /**

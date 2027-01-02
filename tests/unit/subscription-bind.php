@@ -244,7 +244,7 @@ namespace {
     $root = dirname(__DIR__, 2);
     foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'Database/ErrorRepository.php', 'Database/JobRepository.php',
         'Database/YSCwciFieldReport.php', 'YsCart/YSCwciMigrationFields.php', 'YsCart/YSCwciLineOptions.php',
-        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
+        'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Subscriptions/YSCwciSourceChanges.php', 'Subscriptions/YSCwciPackageTimes.php', 'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
@@ -443,8 +443,8 @@ namespace {
     check((lastReport($db)['message'] ?? '') === 'existing:fulfillment_bound(shipping 120.00, woo 160.00)' && (extraOf($db)['fulfillment_bind']['status'] ?? '') === 'bound'
         && (extraOf($db)['import_ref'] ?? '') === 'job9:woo-sub:501' && (extraOf($db)['next_payment_date'] ?? '') === '2027-01-05 10:30:00' && ($result['success'] ?? 0) === 1,
         'B30 the map is updated to bound and keeps the rest; the line says bound');
-    check((Classifier::$calls[0] ?? null) === [['product_id' => 400, 'variant_id' => 410]] && Sub::$finds === [701, 701, 701],
-        'B31 the rerun reads the core row for the gate state and for the comparison with the export, then classifies from it');
+    check((Classifier::$calls[0] ?? null) === [['product_id' => 400, 'variant_id' => 410]] && Sub::$finds === [701, 701, 701, 701],
+        'B31 the rerun reads the core row for the gate state, for the comparison with the export and for the first period, then classifies from it');
     $writes = count($db->mapWrites());
     runBatch();
     check(count(Gate::$binds) === 2 && (Gate::$binds[1][1]['import_ref'] ?? '') === 'job9:woo-sub:501' && count($db->mapWrites()) === $writes
@@ -684,8 +684,8 @@ namespace {
         Sub::$existing = (object)$row;
         Sub::$rows[650] = (object)$row;
         runBatch();
-        // reads on the rerun: the gate state, the comparison with the export, the bind, then the row read back for the next step (that one fails)
-        Sub::$finds = []; Sub::$findsBeforeThrow = 3;
+        // reads on the rerun: the gate state, the comparison with the export, the first period, the bind, then the row read back for the next step (that one fails)
+        Sub::$finds = []; Sub::$findsBeforeThrow = 4;
         runBatch();
         $out = [(string)(lastReport($db)['message'] ?? ''), (string)(ctxOf($db)['next_step'] ?? ''), count(Sub::$finds)];
         Sub::$findsBeforeThrow = -1; Sub::$findThrows = true;
@@ -697,7 +697,7 @@ namespace {
     foreach (['legacy 160.00' => ['renewal_shipping_total' => '160.00', 'fulfillment_contract_kind' => 'legacy'],
         'physical 120.00' => ['renewal_shipping_total' => '120.00', 'fulfillment_contract_kind' => 'physical']] as $name => $row) {
         [$line, $step, $reads, $r] = $rerunUnread($row);
-        check($line === 'existing:fulfillment_mismatch_shipping' && $reads === 4 && str_contains($step, '#650') && str_contains($step, '讀') && str_contains($step, '出錯')
+        check($line === 'existing:fulfillment_mismatch_shipping' && $reads === 5 && str_contains($step, '#650') && str_contains($step, '讀') && str_contains($step, '出錯')
             && str_contains($step, '忽略已匯入') && str_contains($step, '不放行') && !str_contains($step, '放行時會擋下') && !str_contains($step, '商品其實要出貨')
             && !str_contains($step, '確認') && !str_contains($step, 'secret') && ($r['code'] ?? '') === 'fulfillment_unknown',
             'TW3 ' . $name . ': a rerun that cannot read the row back says the read failed and to import again; the release refuses it while it cannot read it');

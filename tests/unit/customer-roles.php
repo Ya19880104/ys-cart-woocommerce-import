@@ -218,6 +218,23 @@ namespace {
     $noRoleLines = array_values(array_filter($rows, static fn (array $row): bool => ($row['context']['role'] ?? null) === ''));
     check(count($noRoleLines) === 1 && str_contains($noRoleLines[0]['message'] ?? '', '會員角色 （沒有角色）：匯出 0 位；略過 3 位（不在這次選的角色裡 3 位）'),
         'E17 and the report gives them the usual per-role line');
+    // The job row names the accounts left out by their old member id: one set per reason, carried across batches.
+    [, $left] = $run([]);
+    check(($left['left_out'] ?? null) === ['can_manage_site' => ['ids' => [1, 8], 'more' => 0], 'can_manage_shop' => ['ids' => [2], 'more' => 0], 'no_role_no_history' => ['ids' => [10], 'more' => 0]],
+        'E25 the ids of the accounts left out are kept in the cursor, by reason, across batches');
+    [, $left] = $run(['roles' => ['vip']]);
+    check(($left['left_out']['role_not_selected']['ids'] ?? null) === [3, 4, 6, 7, 9, 10, 11, 12, 13] && !isset($left['left_out']['no_role_no_history']) && !str_contains((string)json_encode($left), '@'),
+        'E26 so are those outside the chosen roles; no name or email');
+    if (method_exists(CustomerExporter::class, 'leftOut')) {
+        $readLeft = new ReflectionMethod(CustomerExporter::class, 'leftOut');
+        $noteLeft = new ReflectionMethod(CustomerExporter::class, 'noteLeftOut');
+        $sets = [];
+        foreach (range(1, 42) as $id) { $leftArgs = [&$sets, 'role_not_selected', $id]; $noteLeft->invokeArgs(null, $leftArgs); }
+        $leftArgs = [&$sets, 'role_not_selected', 0]; $noteLeft->invokeArgs(null, $leftArgs);
+        check(count($sets['role_not_selected']['ids'] ?? []) === 30 && ($sets['role_not_selected']['more'] ?? null) === 12, 'E27 thirty ids per reason, the others are counted');
+        check($readLeft->invoke(null, ['left_out' => ['role_not_selected' => ['ids' => ['5', -1, 'x', 7], 'more' => '2'], 'made_up' => ['ids' => [1]], 'can_manage_site' => 'x']])
+            === ['role_not_selected' => ['ids' => [5, 7], 'more' => 2]] && $readLeft->invoke(null, []) === [], 'E28 a cursor of an older version or a bad one reads as none');
+    } else { check(false, 'E27 E28 the exporter keeps the ids of the accounts left out'); }
     [, $cursorBy4] = $run([], 7);
     check(($cursorBy4['success'] ?? null) === 9 && JobRepository::$progress['success_count'] === 9 && ($cursorBy4['processed'] ?? null) === 13,
         'E3b success is the number exported also when the last batch leaves an account out');

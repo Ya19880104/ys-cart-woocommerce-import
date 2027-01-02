@@ -14,12 +14,13 @@ function slice(start, end) {
     return source.slice(first, last);
 }
 const actual = 'const restUrl = "https://site.invalid/wp-json/x"; const window = { ysCwciAdmin: { nonce: "n" } };\n'
+    + slice('    const restLink =', '    const backupDownloadUrl =')
     + 'const renderEmptyJobs = () => { jobs.innerHTML = \'<div class="ys-cwci-empty">EMPTY</div>\'; };\n'
     + slice('    const entityLabels =', '    /* 客戶、訂單匯出')
     + slice('    const typeLabels =', '    const setStatus =')
     + slice('    const isTerminal =', '    const formatBytes =')
     + slice('    const progressOf =', '    const renderCapabilities =')
-    + slice('    let renderedJobs =', '    const loadJobs =')
+    + slice('    const safeParse =', '    const loadJobs =')
     + 'globalThis.subject = { renderJobs };';
 
 // A list element that turns its markup into report panels and buttons, made anew each time the markup is set (as a browser does).
@@ -107,6 +108,12 @@ s.renderJobs([]);
 check(s.jobs.writes === 1 && s.jobs.innerHTML.includes('EMPTY'), 'JR7 an empty list is drawn once');
 s.renderJobs([job(1)]);
 check(s.jobs.writes === 2 && s.jobs.innerHTML.includes('data-job-id="1"'), 'JR8 the first job after an empty list is drawn');
+
+s = setup();
+s.renderJobs([job(3, { entity: 'coupons', cursor_json: JSON.stringify({ note: '新建 2 張。其中 1 張停用<b>' }) }), job(2, { cursor_json: '{"line":3}' }), job(1)]);
+check(s.jobs.innerHTML.split('ys-cwci-job__note').length === 2
+    && s.jobs.innerHTML.includes('<p class="ys-cwci-text ys-cwci-job__note">新建 2 張。其中 1 張停用&lt;b&gt;</p>'),
+    'JR10 the closing line of an import is shown under that job as text, the jobs without one show nothing extra');
 
 const admin = source.slice(source.indexOf('    window.setInterval(() => {'));
 check(/window\.setInterval\(\(\) => \{\s*if \(!document\.hidden && !autoRunningJobId\) \{\s*loadJobs\(\);/.test(admin) && admin.includes('}, 15000);'),

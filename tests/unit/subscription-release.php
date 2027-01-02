@@ -196,7 +196,7 @@ namespace {
     use YangSheep\YsCartWooImport\Jobs\JobRunner;
 
     $root = dirname(__DIR__, 2);
-    foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciImportGate.php',
+    foreach (['Database/TableMaker.php', 'Database/MapRepository.php', 'YsCart/YSCwciPersonName.php', 'YsCart/YSCwciTaiwanAddress.php', 'Subscriptions/YSCwciSubscriptionMapper.php', 'Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php',
         'YsCart/YSCwciPlainName.php', 'YsCart/YSCwciInvoiceImport.php', 'YsCart/YSCwciDeliveryTime.php', 'Subscriptions/YSCwciSubscriptionNote.php', 'Subscriptions/YSCwciSubscriptionImporter.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
@@ -247,7 +247,8 @@ namespace {
     check(str_contains(out(), 'error:1 of 2'), 'C9 the error counts the subscriptions not released');
 
     fresh();
-    check(release(['703']) === 'error' && Gate::$releases === [] && str_contains(out(), 'log:#703 not_imported'), 'C10 a subscription this plugin did not import is not sent to the gate');
+    check(release(['703']) === 'error' && Gate::$releases === [] && str_contains(out(), 'log:#703 not_imported') && str_contains(out(), '匯入報告裡有這一筆的，照那一列寫的下一步做'),
+        'C10 a subscription that is not in the map is not sent to the gate; the line points to the import report first');
     fresh();
     check(release(['701', '701']) === 'ok' && count(Gate::$releases) === 1, 'C11 a repeated id is released once');
     foreach (['abc', '0', '-1', '1.5', '7e2', ' 701'] as $bad) {
@@ -285,7 +286,7 @@ namespace {
     fresh(); $Row::$rows[701] = null;
     check(release(['701']) === 'ok' && count(Gate::$releases) === 1, 'F8 a row the model cannot find is left to the gate, which refuses on its own');
     fresh(); $Row::$rows[701] = (object)['id' => 701, 'product_id' => 40, 'variant_id' => 41, 'fulfillment_contract_kind' => 'legacy'];
-    check(release(['703', '701']) === 'error' && $Row::$finds === [701], 'F9 a subscription this plugin did not import is not read at all');
+    check(release(['703', '701']) === 'error' && array_values(array_unique($Row::$finds)) === [701], 'F9 a subscription this plugin did not import is not read at all');
     // This stand-in core has no bind_fulfillment(): the refusal says to update the core, then import again in skip mode.
     fresh(); $Row::$rows[701] = (object)['id' => 701, 'product_id' => 40, 'variant_id' => 41, 'fulfillment_contract_kind' => 'legacy'];
     release(['701']);
@@ -380,13 +381,15 @@ namespace {
     $db = fresh(); $withExtra($db, ['fulfillment_bind' => $bound('160.00')]);
     $Row::$rows[701] = (object)['id' => 701, 'product_id' => 40, 'variant_id' => 41, 'fulfillment_contract_kind' => 'legacy', 'renewal_shipping_total' => '120.00'];
     check(release(['701'], $accept) === 'error' && str_contains(out(), 'log:#701 fulfillment_missing') && $db->writes === [], 'R16 missing delivery details are refused first, nothing confirmed');
-    check(\YangSheep\YsCartWooImport\Subscriptions\YSCwciImportGate::release(701)['code'] === 'fulfillment_missing' && $Row::$finds === [701, 701],
+    $Row::$finds = [];
+    check(\YangSheep\YsCartWooImport\Subscriptions\YSCwciImportGate::release(701)['code'] === 'fulfillment_missing' && $Row::$finds === [701],
         'R17 the row is read once per release');
     $db = fresh(); $withExtra($db, ['fulfillment_bind' => $bound('160.00')]); $Row::$rows[701] = $shipRow('120.00');
     check(release(['701'], ['yes' => true, 'accept-shipping-diff' => 'no']) === 'error' && Gate::$releases === [], 'R18 only the plain flag confirms');
 
     // ── a failed read of the core row is not "not found": nothing is compared, nothing is released ──
     $db = fresh(); $withExtra($db, ['fulfillment_bind' => $bound('160.00')]); $Row::$rows[701] = $shipRow('120.00'); $Row::$failQuery = true;
+    $db->failTargets = [999]; // the list before the question reads the row too; as wpdb does, the next map read clears the error it left
     check(release(['701']) === 'error' && Gate::$releases === [] && str_contains(out(), 'log:#701 fulfillment_unknown'), 'FA1 a core row whose query failed is not released');
     $db = fresh(); $withExtra($db, ['fulfillment_bind' => $bound('160.00')]); $Row::$rows[701] = $shipRow('120.00'); $Row::$failQuery = true;
     check(release(['701'], $accept) === 'error' && Gate::$releases === [] && $db->writes === [], 'FA2 nor confirmed with the flag');

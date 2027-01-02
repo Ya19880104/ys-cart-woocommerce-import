@@ -12,6 +12,7 @@ use YangSheep\YsCartWooImport\Database\MapRepository;
 use YangSheep\YsCartWooImport\Database\TableMaker;
 use YangSheep\YsCartWooImport\Database\Transaction;
 use YangSheep\YsCartWooImport\Database\YSCwciFieldReport;
+use YangSheep\YsCartWooImport\Database\YSCwciOtherSource;
 use YangSheep\YsCartWooImport\Packages\PackageReader;
 use YangSheep\YsCartWooImport\YsCart\YSCwciTemperaturePlan as Temperature;
 // MediaSideloader 同 namespace（YsCart），無需 use。
@@ -143,6 +144,12 @@ final class ProductImporter
     /** 最近一次 importVariant 寫的拆開規格：要列進哪一張清單（SPLIT_*，沒有是空字串）。 */
     private string $lastSplitList = '';
 
+    /** 貨號或網址代稱和另一個來源的商品相同、這次改用加了來源記號的：清單名。 */
+    public const RENAMED_OTHER_SOURCE = 'product_renamed_other_source';
+
+    /** 店家確定要另外匯入第二個來源（工作選項 allow_other_source）：這時才查新站的商品是哪個來源的。 */
+    private bool $otherSources = false;
+
     /** 舊站商品編號 => 這個工作是不是保留了新站的規格選項（規格的選項也跟著保留）；一批讀一次。 */
     private array $axesKeptBy = [];
 
@@ -170,6 +177,7 @@ final class ProductImporter
         // 溫層對照（Woo 運送類別 → YS 溫層鍵），JobController 已用 YSCwciImportOptions 過濾。
         $temperatureMap = is_array($options['temperature_layer_map'] ?? null) ? $options['temperature_layer_map'] : [];
         $this->filePath = $filePath;
+        $this->otherSources = ($options['allow_other_source'] ?? false) === true;
         $this->variantPrices = null;
         $this->fields = new YSCwciFieldReport();
         // 0.9.0：套件有分類檔就先匯分類（categories），再商品（products）、規格（variants）。
@@ -563,6 +571,7 @@ final class ProductImporter
             || !method_exists('\\YangSheep\\Ecommerce\\Services\\Projection\\YSProductImportPayload', 'from_array'))) {
             throw new \RuntimeException('core_product_import_unsupported');
         }
+        $this->separate($fingerprint, $record, $data);
         // 新站改過的欄位保留（YSCwciFieldGuard）；寫好之後記這次寫的值，「忽略已匯入」略過的既有商品不記。
         // 多規格與訂閱商品的規格選項也比（axes，不是商品列的欄位，送核心前拿掉）；一般商品新站後台存檔一律清空屬性列，不比。
         if (ProductMapper::variantManaged($record)) {
@@ -600,6 +609,32 @@ final class ProductImporter
         }
 
         return $id;
+    }
+
+    /**
+     * 站上有兩個來源時：核心沒有這件商品的來源紀錄就照貨號、網址代稱找既有商品，兩個舊站剛好相同會接到另一個來源的商品
+     * （整件被蓋掉，或規格掛錯商品）。所以和另一個來源的商品相同時，這一件改用加了來源記號的貨號、代稱，另外建。
+     * 店家自己建的商品照舊對上。讀不到是誰的就丟例外，這一件不寫、報告列出來。
+     */
+    private function separate(string $fingerprint, array $record, array &$data): void
+    {
+        if (!$this->otherSources) {
+            return;
+        }
+        $sourceId = (string)($record['source_id'] ?? '');
+        $mine = (int)((new MapRepository())->find($fingerprint, 'product', $sourceId)->target_id ?? 0);
+        $mark = YSCwciOtherSource::mark($fingerprint);
+        $changed = [];
+        foreach (['sku' => ['貨號', 100], 'slug' => ['網址代稱', 255]] as $field => [$label, $max]) {
+            $value = is_string($data[$field] ?? null) ? $data[$field] : '';
+            if ($value !== '' && YSCwciOtherSource::holdsProduct($fingerprint, $field, $value, $mine)) {
+                $data[$field] = mb_substr($value, 0, $max - strlen($mark)) . $mark;
+                $changed[] = $label;
+            }
+        }
+        if ($changed !== []) {
+            $this->fields?->listId(self::RENAMED_OTHER_SOURCE, sprintf('商品 %s：%s', $sourceId, implode('、', $changed)));
+        }
     }
 
     /**

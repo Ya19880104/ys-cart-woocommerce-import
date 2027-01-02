@@ -50,8 +50,11 @@ final class CustomerExporter
         $users = $query->get_results();
         $writer = new PackageWriter();
         $birthdayKeys = YSCwciSourceFields::birthdayKeys($options, 'user');
+        $tierKeys = YSCwciSourceFields::memberKeys($options, 'tier');
+        $expiryKeys = YSCwciSourceFields::memberKeys($options, 'expiry');
         $roleCounts = self::roleCounts($cursor);
         $noRoleIds = self::noRoleIds($cursor);
+        $leftOut = self::leftOut($cursor);
         $exported = 0;
 
         foreach ($users as $user) {
@@ -65,9 +68,10 @@ final class CustomerExporter
                 self::noteNoRole($noRoleIds[$code], (int)($user->ID ?? 0));
             }
             if ($reason !== '') {
+                self::noteLeftOut($leftOut, $reason, (int)($user->ID ?? 0));
                 continue;
             }
-            $writer->appendJsonLine($packageId, 'customers.jsonl', $this->serializeUser($user, $birthdayKeys));
+            $writer->appendJsonLine($packageId, 'customers.jsonl', $this->serializeUser($user, $birthdayKeys, $tierKeys, $expiryKeys));
             $exported++;
         }
 
@@ -83,6 +87,7 @@ final class CustomerExporter
             'success' => ((int)($cursor['success'] ?? 0)) + $exported,
             self::ROLE_CURSOR => $roleCounts,
             self::NO_ROLE_CURSOR => $noRoleIds,
+            self::LEFT_OUT_CURSOR => $leftOut,
         ]);
         if ($done) {
             self::reportRoles($jobId, $roleCounts, $selected, $noRoleIds);
@@ -102,6 +107,12 @@ final class CustomerExporter
      * 放不下時（例如九位數的編號）分成幾列，每列都是整句（YSCwciFieldReport::rows()）。
      */
     public const NO_ROLE_ID_MAX = 200;
+
+    /** 游標裡記沒有匯出的帳號舊站會員編號的鍵：每個原因（skipReason()）一份。工作紀錄那一列用它寫是哪幾位，不寫姓名、Email。 */
+    public const LEFT_OUT_CURSOR = 'left_out';
+
+    /** 工作紀錄那一列每個原因列多少個會員編號；多的寫「另有 N 位沒列」。 */
+    public const LEFT_OUT_MAX = 30;
 
     /** 角色代號的寫法，同 YSCwciCustomerRoles::ROLE_PATTERN（英數、底線、連字號，中間可以有空白，1～50 字）。 */
     public const ROLE_PATTERN = '/^[A-Za-z0-9_-](?:[A-Za-z0-9 _-]{0,48}[A-Za-z0-9_-])?\z/';
@@ -227,6 +238,38 @@ final class CustomerExporter
         }
     }
 
+    /** @return array<string, array{ids: list<int>, more: int}> 游標裡累計的沒有匯出的帳號；舊版的游標沒有這一項 */
+    private static function leftOut(array $cursor): array
+    {
+        $out = [];
+        foreach (is_array($cursor[self::LEFT_OUT_CURSOR] ?? null) ? $cursor[self::LEFT_OUT_CURSOR] : [] as $reason => $set) {
+            if (!is_array($set) || !in_array($reason, ['can_manage_site', 'can_manage_shop', 'role_not_selected', 'no_role_no_history'], true)) {
+                continue;
+            }
+            foreach (is_array($set['ids'] ?? null) ? $set['ids'] : [] as $id) {
+                self::noteLeftOut($out, $reason, (int)$id);
+            }
+            $out[$reason] ??= ['ids' => [], 'more' => 0];
+            $out[$reason]['more'] += max(0, (int)($set['more'] ?? 0));
+        }
+
+        return $out;
+    }
+
+    /** @param array<string, array{ids: list<int>, more: int}> $sets 記一位沒有匯出的帳號（超過上限只加人數） */
+    private static function noteLeftOut(array &$sets, string $reason, int $userId): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+        $sets[$reason] ??= ['ids' => [], 'more' => 0];
+        if (count($sets[$reason]['ids']) < self::LEFT_OUT_MAX) {
+            $sets[$reason]['ids'][] = $userId;
+        } else {
+            ++$sets[$reason]['more'];
+        }
+    }
+
     /** 沒有角色那兩行句尾的會員編號；沒有就空字串。 */
     private static function idTail(array $set): string
     {
@@ -318,10 +361,13 @@ final class CustomerExporter
      * 套件因此和資料庫備份一樣要保密；雜湊不寫進任何報告或紀錄。
      *
      * @param list<string> $birthdayKeys
+     * @param list<string> $tierKeys   會員等級的 meta key（YSCwciSourceFields::memberKeys()）
+     * @param list<string> $expiryKeys 等級到期日的 meta key
      */
-    public function serializeUser(\WP_User $user, array $birthdayKeys = []): array
+    public function serializeUser(\WP_User $user, array $birthdayKeys = [], array $tierKeys = [], array $expiryKeys = []): array
     {
         $userId = (int)$user->ID;
+        $meta = static fn (string $key): mixed => get_user_meta($userId, $key, true);
 
         return [
             'source_id' => (string)$user->ID,
@@ -335,9 +381,11 @@ final class CustomerExporter
             'user_pass' => (string)$user->user_pass,
             // 舊站的角色代號：新站有、權限不超過一般顧客的才加給匯入新建的帳號（見 YSCwciCustomerRoles）。
             'roles' => self::roles($user),
-            'birthday' => YSCwciSourceFields::birthday(static fn (string $key): mixed => get_user_meta($userId, $key, true), $birthdayKeys),
+            'birthday' => YSCwciSourceFields::birthday($meta, $birthdayKeys),
             'billing' => $this->metaAddress($userId, 'billing'),
             'shipping' => $this->metaAddress($userId, 'shipping'),
+            // 0.9.2：累積消費、訂單數、會員等級與到期日（新站 YS CART 3.0.7 起帶進會員資料，見 YSCwciMemberTier）。
+            'member' => YSCwciSourceFields::member($userId, $meta, $tierKeys, $expiryKeys),
         ];
     }
 

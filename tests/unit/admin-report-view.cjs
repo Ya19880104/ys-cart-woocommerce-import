@@ -48,9 +48,14 @@ function fixture(answers) {
     await f.subject.showErrors(9, null, 3);
     check(f.panel.innerHTML.includes('第 3／3 頁') && f.panel.innerHTML.includes('data-page="2"') && !f.panel.innerHTML.includes('data-page="4"')
         && f.panel.innerHTML.includes('超商門市沒有對到：原因：r450'), 'R4 the last page offers the previous page only');
+    f = fixture({ '/ys-cart-wc-import/v1/jobs/9/errors?page=1': { rows: [{ entity: 'field_summary', source_id: '', message: 'x', text: '清單（2 筆）：#501、<i>#502</i>。', folded: { lead: '清單（2 筆）<b>。', items: ['#501', '<i>#502</i>'] } },
+        { entity: 'field_summary', source_id: '', message: 'x', text: '沒有清單。', folded: { lead: 'y', items: [] } }], total: 2, page: 1, pages: 1, per_page: 200 } });
+    await f.subject.showErrors(9, null);
+    check(f.panel.innerHTML.includes('<details class="ys-cwci-report__fold"><summary>清單（2 筆）&lt;b&gt;。</summary><ul><li>#501</li><li>&lt;i&gt;#502&lt;/i&gt;</li></ul></details>')
+        && !f.panel.innerHTML.includes('清單（2 筆）：#501') && f.panel.innerHTML.includes('<span>沒有清單。</span>'), 'R4b a list with items folds to one line that opens to the items (escaped); a list without items is the plain sentence');
     f = fixture({ '/ys-cart-wc-import/v1/jobs/9/errors?page=1': { rows: [], total: 0, page: 1, pages: 1, per_page: 200 } });
     await f.subject.showErrors(9, null);
-    check(f.panel.innerHTML.includes('共 0 列') && !f.panel.innerHTML.includes('下載 CSV') && !f.panel.innerHTML.includes('data-page'),
+    check(f.panel.innerHTML.includes('沒有要提醒的事。') && !f.panel.innerHTML.includes('共 0 列') && !f.panel.innerHTML.includes('下載 CSV') && !f.panel.innerHTML.includes('data-page'),
         'R5 an empty report says so and offers no pages and no CSV');
     f = fixture({ '/ys-cart-wc-import/v1/jobs/9/errors-csv': { filename: 'ys-cart-wc-import-job-9-report.csv', csv: '\ufeff"編號"\r\n', rows: 450 } });
     await f.subject.downloadReportCsv(9, null);

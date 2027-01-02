@@ -10,6 +10,7 @@ use YangSheep\YsCartWooImport\Database\ErrorRepository;
 use YangSheep\YsCartWooImport\Database\JobRepository;
 use YangSheep\YsCartWooImport\Database\MapRepository;
 use YangSheep\YsCartWooImport\Database\YSCwciFieldReport;
+use YangSheep\YsCartWooImport\Database\YSCwciOtherSource;
 use YangSheep\YsCartWooImport\Packages\PackageReader;
 
 final class CustomerImporter
@@ -41,6 +42,9 @@ final class CustomerImporter
      */
     private bool $keepNewSiteAddress = false;
 
+    /** 店家確定要另外匯入第二個來源（工作選項 allow_other_source）：這時才查會員是哪個來源先匯的。 */
+    private bool $otherSources = false;
+
     private static function safeReason(Throwable $e): string
     {
         return in_array($e->getMessage(), self::SAFE_REASONS, true) ? $e->getMessage() : self::FALLBACK_REASON;
@@ -65,6 +69,7 @@ final class CustomerImporter
         $mode = (string)($options['mode'] ?? 'update'); // v0.7.0
         $this->issueBirthdayGift = ($options['issue_birthday_gift'] ?? false) === true;
         $this->keepNewSiteAddress = ($options['keep_new_site_address'] ?? false) === true;
+        $this->otherSources = ($options['allow_other_source'] ?? false) === true;
         $this->fields = new YSCwciFieldReport();
 
         // 首批時用 manifest 計數設定進度條分母。
@@ -119,6 +124,7 @@ final class CustomerImporter
         if ($done) {
             YSCwciFieldReport::flush($jobId, $fields, array_merge(
                 YSCwciBirthday::giftNotes($fields['birthday'] ?? [], $this->issueBirthdayGift),
+                YSCwciMemberTier::notes($fields['member_tier'] ?? []),
                 [YSCwciFieldReport::NOT_THIS_ROUND]
             ));
             YSCwciFieldReport::flushLists($jobId, $lists);
@@ -156,6 +162,13 @@ final class CustomerImporter
             throw new \RuntimeException('Unable to create YS CART customer.');
         }
 
+        // 站上有兩個來源、同一個 Email 的會員是另一個來源先匯的：同一位會員，只補空白的，不用這個來源的資料蓋過去。
+        $shared = $this->otherSources && $existedBefore ? YSCwciOtherSource::customerRows($fingerprint, (int)$customerId) : [];
+        if ($shared !== []) {
+            $mode = 'skip';
+            $this->fields?->listId('customer_other_source', '會員 ' . $sourceId);
+        }
+
         $previous = $this->previousDigests($fingerprint, $sourceId);
         $write = !('skip' === $mode && $existedBefore);
         $data = CustomerMapper::mapCustomer($record, $userId);
@@ -179,6 +192,14 @@ final class CustomerImporter
         // 晚於今天、算起來（匯入當天）未滿 MIN_BIRTHDAY_AGE 歲的沒寫進會員資料：列出舊站會員編號讓店家看（不寫日期）。
         if (in_array($birthday, YSCwciBirthday::LISTED, true)) {
             $this->fields?->listId('birthday_young_member', '會員 ' . $sourceId);
+        }
+        // 0.9.2：累積消費、訂單數、會員等級與到期日交給核心（3.0.7 起）；「忽略已匯入」只補還沒帶過的（見 YSCwciMemberTier）。
+        // 等級帶到了沒有記在對應表（member_tier＝settled，每次有送等級就照那次的結果重記），「忽略已匯入」才補得到之前沒帶到的等級。
+        $member = YSCwciMemberTier::bring((int)$customerId, $record, $mode, $existedBefore,
+            $this->previousTierSettled($fingerprint, $sourceId) || array_filter($shared, [self::class, 'tierSettled']) !== []);
+        $this->fields?->add('member_tier', $member['code']);
+        foreach ($member['lists'] as $list) {
+            $this->fields?->listId($list, '會員 ' . $sourceId);
         }
         // 註冊日與帳號的名字、姓氏：只寫匯入新建的帳號，兩種模式都做（見 YSCwciAccountFacts）。
         $facts = YSCwciAccountFacts::bring($userId, (int)$customerId, $record, $fingerprint, $mode);
@@ -207,9 +228,34 @@ final class CustomerImporter
             (int)$customerId,
             'ys_customer',
             ['user_id' => $userId, 'email' => $email] + ($digests !== [] ? ['address' => $digests] : [])
+                + ($member['settled'] ? ['member_tier' => self::TIER_SETTLED] : [])
         );
 
         return (int)$customerId;
+    }
+
+    /** 對應表 extra 的 member_tier：舊站的會員等級已經帶到（寫了，或新站自己的等級照規則保留）。 */
+    private const TIER_SETTLED = 'settled';
+
+    /** 上次匯入有沒有把等級帶到（對應表記著的）；沒有或讀不到回 false（「忽略已匯入」會再送一次等級，核心重跑結果相同）。 */
+    private function previousTierSettled(string $fingerprint, string $sourceId): bool
+    {
+        try {
+            $row = (new MapRepository())->findLegacy($fingerprint, 'customer', $sourceId);
+        } catch (Throwable $e) {
+            unset($e);
+            return false;
+        }
+
+        return is_object($row) && self::tierSettled($row);
+    }
+
+    /** 對應表的這一列記著等級已經帶到。 */
+    private static function tierSettled(object $row): bool
+    {
+        $extra = json_decode((string)($row->extra_json ?? ''), true);
+
+        return is_array($extra) && ($extra['member_tier'] ?? null) === self::TIER_SETTLED;
     }
 
     /**

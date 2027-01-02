@@ -41,7 +41,7 @@ namespace {
     use YangSheep\YsCartWooImport\Subscriptions\YSCwciImportGate as Gate;
 
     $root = dirname(__DIR__, 2);
-    foreach (['Subscriptions/YSCwciImportGate.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
+    foreach (['Subscriptions/YSCwciFirstPeriod.php', 'Subscriptions/YSCwciImportGate.php', 'Cli/YSCwciTokenCommand.php'] as $file) {
         if (is_file($root . '/src/' . $file)) { require $root . '/src/' . $file; } else { echo "MISSING src/{$file}\n"; }
     }
 
